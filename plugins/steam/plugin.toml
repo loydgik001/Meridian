@@ -1,6 +1,6 @@
 protocol = 1
 id = "steam"
-version = "0.1.0"
+version = "0.1.1"
 name = "plugin_name"
 description = "plugin_description"
 icon = "icon.png"

@@ -3,10 +3,10 @@ members = ["crates/engine", "crates/sdk", "crates/cli", "plugins/steam"]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "GPL-3.0-only"
 repository = "https://github.com/loydgik001/Meridian"
 
 [workspace.dependencies]
-multiplayer_sdk = { path = "crates/sdk", version = "0.1.0" }
+multiplayer_sdk = { path = "crates/sdk", version = "0.1.1" }

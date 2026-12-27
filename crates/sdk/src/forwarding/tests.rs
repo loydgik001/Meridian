@@ -116,6 +116,15 @@ async fn remaps_tcp_and_udp_then_withdraws_both_sockets() {
         datagrams.send_to(b"back", sender).await.unwrap();
         user.recv_from(&mut data).await.unwrap();
         assert_eq!(&data, b"back");
+        let mut previous = TcpStream::connect(mapped).await.unwrap();
+        let (_old, _) = game.accept().await.unwrap();
+        let replacement = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut revised = rules.to_vec();
+        revised[0].port = replacement.local_addr().unwrap().port().try_into().unwrap();
+        tx.send(revised).unwrap();
+        assert_eq!(previous.read(&mut [0]).await.unwrap(), 0);
+        let _next = TcpStream::connect(mapped).await.unwrap();
+        replacement.accept().await.unwrap();
         tx.send(vec![]).unwrap();
         while TcpListener::bind(mapped).await.is_err() || UdpSocket::bind(mapped).await.is_err() {
             tokio::task::yield_now().await;

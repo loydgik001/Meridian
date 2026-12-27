@@ -1,4 +1,4 @@
-use crate::{account::Login, steam::APP_ID};
+use crate::account::{Login, desktop_client};
 use multiplayer_sdk::{Relay, Request, Result};
 use std::{
     ffi::CString,
@@ -22,11 +22,7 @@ pub(crate) async fn relays() -> Result<Vec<Relay>> {
         let login = Login::anonymous("").await?;
         measure(&login.callbacks)
     } else {
-        let client = Client::init_app(APP_ID).map_err(|_| "steam")?;
-        if !client.user().logged_on() {
-            return Err("steam");
-        }
-        measure(&client)
+        measure(&desktop_client()?)
     }
 }
 

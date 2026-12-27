@@ -148,6 +148,17 @@ impl Forward {
         worker.spawn(task);
         Self { input, worker }
     }
+
+    async fn close(mut self) {
+        drop(self.input);
+        // Allow the listener to report closed TCP flows even when its port stays published.
+        if timeout(Duration::from_secs(1), self.worker.join_next())
+            .await
+            .is_err()
+        {
+            self.worker.shutdown().await;
+        }
+    }
 }
 
 async fn connect(target: Backend, out: Out, id: u32, rx: mpsc::Receiver<Frame>) -> u32 {
@@ -175,6 +186,10 @@ async fn serve(target: Backend, out: Out, mut input: mpsc::Receiver<Frame>) {
             item = input.recv() => {
                 let Some(frame) = item else { break; };
                 let id = frame.id;
+                if frame.kind == OPEN && flows.len() >= MAX_FLOWS && !flows.contains_key(&id) {
+                    let _ = out.send(packet(CLOSE, target.exposed.get(), id, &[])).await;
+                    continue;
+                }
                 if matches!(frame.kind, OPEN | UDP) && flows.len() < MAX_FLOWS {
                     flows.entry(id).or_insert_with(|| {
                         let (send, rx) = mpsc::channel(32);
@@ -191,6 +206,9 @@ async fn serve(target: Backend, out: Out, mut input: mpsc::Receiver<Frame>) {
                 }
             }
         }
+    }
+    if target.protocol == Transport::Tcp {
+        close_tcp(tasks, flows, &out, target.exposed.get()).await;
     }
 }
 
@@ -231,6 +249,15 @@ async fn listen_tcp(
             }
         }
     }
+    close_tcp(tasks, flows, &out, port).await;
+}
+
+async fn close_tcp(
+    mut tasks: JoinSet<u32>,
+    flows: HashMap<u32, mpsc::Sender<Frame>>,
+    out: &Out,
+    port: u16,
+) {
     tasks.shutdown().await;
     for id in flows.into_keys() {
         if out.send(packet(CLOSE, port, id, &[])).await.is_err() {
@@ -340,15 +367,19 @@ pub async fn host(link: Link, selection: watch::Receiver<Vec<Backend>>) -> Resul
 }
 
 async fn serve_peer(mut link: Link, mut selection: watch::Receiver<Vec<Backend>>) -> Result<()> {
-    let mut routes = HashMap::new();
-    let mut previous = Vec::new();
+    let mut routes = HashMap::<Endpoint, Forward>::new();
+    let mut previous = Vec::<Backend>::new();
     loop {
         let ports = selection.borrow_and_update().clone();
-        routes.retain(|key, _| {
-            ports
-                .iter()
-                .any(|p| p.endpoint() == *key && previous.contains(p))
-        });
+        for old in &previous {
+            if !ports.contains(old)
+                && let Some(route) = routes.remove(&old.endpoint())
+                && old.protocol == Transport::Tcp
+                && ports.iter().any(|p| p.endpoint() == old.endpoint())
+            {
+                route.close().await;
+            }
+        }
         for rule in &ports {
             routes.entry(rule.endpoint()).or_insert_with(|| {
                 let (input, rx) = mpsc::channel(64);

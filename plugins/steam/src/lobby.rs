@@ -1,5 +1,6 @@
 use crate::{
     PLUGIN_ID,
+    account::social_client,
     invite::{Invite, is_user},
     mode_name,
     steam::{APP_ID, TICK},
@@ -12,8 +13,8 @@ use std::{
     time::{Duration, Instant},
 };
 use steamworks::{
-    Client, DistanceFilter, FriendFlags, LobbyDataUpdate, LobbyId, LobbyKey, LobbyType,
-    StringFilter, StringFilterKind, sys,
+    CallbackResult, Client, DistanceFilter, FriendFlags, LobbyDataUpdate, LobbyId, LobbyKey,
+    LobbyType, StringFilter, StringFilterKind, sys,
 };
 
 const PLUGIN: &str = "meridian_plugin";
@@ -21,6 +22,11 @@ const DETAILS: &str = "meridian_room";
 const COUNT: &str = "meridian_count";
 const WAIT: Duration = Duration::from_secs(8);
 const MAX_ROOMS: usize = 50;
+
+fn matchmaking_api() -> Result<*mut sys::ISteamMatchmaking> {
+    let api = unsafe { sys::SteamAPI_SteamMatchmaking_v009() };
+    if api.is_null() { Err("lobby") } else { Ok(api) }
+}
 
 pub(crate) fn player_name(name: String, id: u64) -> String {
     if valid_name(&name) && name != "[unknown]" {
@@ -48,18 +54,16 @@ pub(crate) struct Listing {
 
 impl Listing {
     pub async fn create(client: &Client, limit: u16) -> Result<Self> {
+        matchmaking_api()?;
         let mm = client.matchmaking();
         let (tx, mut rx) = tokio::sync::oneshot::channel();
         // Start private so a new lobby cannot be discovered before its policy is ready.
         mm.create_lobby(LobbyType::Private, limit.into(), move |result| {
-            if let Err(Ok(id)) = tx.send(result) {
-                // A timed-out live update can still receive LobbyCreated later.
-                unsafe {
-                    let api = sys::SteamAPI_SteamMatchmaking_v009();
-                    if !api.is_null() {
-                        sys::SteamAPI_ISteamMatchmaking_LeaveLobby(api, id.raw());
-                    }
-                }
+            // A timed-out live update can still receive LobbyCreated later.
+            if let Err(Ok(id)) = tx.send(result)
+                && let Ok(api) = matchmaking_api()
+            {
+                unsafe { sys::SteamAPI_ISteamMatchmaking_LeaveLobby(api, id.raw()) };
             }
         });
         let id = tokio::time::timeout(WAIT, async {
@@ -112,16 +116,14 @@ impl room::Listing for Listing {
         };
         // steamworks-rs 0.13.1 only wraps the lobby creation parameters. The
         // live setters operate on this owner's existing matchmaking handle.
-        let api = unsafe { sys::SteamAPI_SteamMatchmaking_v009() };
-        if api.is_null()
-            || !unsafe {
-                sys::SteamAPI_ISteamMatchmaking_SetLobbyMemberLimit(
-                    api,
-                    self.id.raw(),
-                    settings.limit.into(),
-                )
-            }
-            || !self.set_count(count)
+        let api = matchmaking_api()?;
+        if !unsafe {
+            sys::SteamAPI_ISteamMatchmaking_SetLobbyMemberLimit(
+                api,
+                self.id.raw(),
+                settings.limit.into(),
+            )
+        } || !self.set_count(count)
             || !self.client.matchmaking().set_lobby_data(
                 self.id,
                 DETAILS,
@@ -172,19 +174,40 @@ fn parse(id: LobbyId, json: &str, count: &str, friend_id: Option<u64>) -> Option
     })
 }
 
+#[derive(Default)]
+struct LobbySearch {
+    pending: HashSet<LobbyId>,
+    answered: HashSet<LobbyId>,
+    visible: Vec<LobbyId>,
+}
+
+impl LobbySearch {
+    fn update(&mut self, event: LobbyDataUpdate) {
+        if event.member.raw() != event.lobby.raw() || !self.pending.remove(&event.lobby) {
+            return;
+        }
+        // Steam can still return cached metadata after reporting that a lobby is gone.
+        self.answered.insert(event.lobby);
+        if event.success {
+            self.visible.push(event.lobby);
+        }
+    }
+
+    fn finish(mut self, public: &[LobbyId]) -> Vec<LobbyId> {
+        self.visible.extend(
+            public
+                .iter()
+                .copied()
+                .filter(|id| self.answered.insert(*id)),
+        );
+        self.visible
+    }
+}
+
 pub(crate) fn browse() -> Result<Vec<Lobby>> {
-    if !unsafe { sys::SteamAPI_IsSteamRunning() } {
-        return Err("steam");
-    }
-    let client = Client::init_app(APP_ID).map_err(|_| "steam")?;
-    if !client.user().logged_on() {
-        return Err("steam");
-    }
+    let (client, _) = social_client()?;
+    let api = matchmaking_api()?;
     let mm = client.matchmaking();
-    let (updates, data) = mpsc::channel();
-    let _callback = client.register_callback(move |update: LobbyDataUpdate| {
-        let _ = updates.send(update.lobby);
-    });
     let friends: HashMap<_, _> = client
         .friends()
         .get_friends(FriendFlags::IMMEDIATE)
@@ -196,13 +219,10 @@ pub(crate) fn browse() -> Result<Vec<Lobby>> {
         })
         .collect();
     // steamworks-rs 0.13.1 exposes LobbyDataUpdate but not RequestLobbyData.
-    let api = unsafe { sys::SteamAPI_SteamMatchmaking_v009() };
-    let mut pending = HashSet::new();
+    let mut search = LobbySearch::default();
     for &id in friends.keys() {
-        if !api.is_null()
-            && unsafe { sys::SteamAPI_ISteamMatchmaking_RequestLobbyData(api, id.raw()) }
-        {
-            pending.insert(id);
+        if unsafe { sys::SteamAPI_ISteamMatchmaking_RequestLobbyData(api, id.raw()) } {
+            search.pending.insert(id);
         }
     }
     let (tx, rx) = mpsc::channel();
@@ -219,26 +239,27 @@ pub(crate) fn browse() -> Result<Vec<Lobby>> {
     let started = Instant::now();
     let mut public = None;
     while started.elapsed() < WAIT {
-        client.run_callbacks();
-        for id in data.try_iter() {
-            pending.remove(&id);
-        }
+        client.process_callbacks(|event| {
+            if let CallbackResult::LobbyDataUpdate(update) = event {
+                search.update(update);
+            }
+        });
         if let Ok(result) = rx.try_recv() {
             public = result.ok();
         }
-        if public.is_some() && (pending.is_empty() || started.elapsed() > Duration::from_secs(3)) {
+        if public.is_some()
+            && (search.pending.is_empty() || started.elapsed() > Duration::from_secs(3))
+        {
             break;
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    let mut seen = HashSet::new();
     let mut remaining = MAX_LINE as usize - 64;
-    let items: Vec<_> = friends
-        .keys()
-        .copied()
-        .chain(public.iter().flatten().copied())
+    let items: Vec<_> = search
+        .finish(public.as_deref().unwrap_or_default())
+        .into_iter()
         .filter_map(|id| {
-            if !seen.insert(id) || mm.lobby_data(id, PLUGIN)? != PLUGIN_ID {
+            if mm.lobby_data(id, PLUGIN)? != PLUGIN_ID {
                 return None;
             }
             let item = parse(
@@ -261,6 +282,26 @@ pub(crate) fn browse() -> Result<Vec<Lobby>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn friend_rooms_require_a_successful_lobby_refresh_or_a_public_result() {
+        let [active, closed, waiting, public] = [1, 2, 3, 4].map(LobbyId::from_raw);
+        let mut search = LobbySearch::default();
+        search.pending.extend([active, closed, waiting]);
+        search.update(LobbyDataUpdate {
+            lobby: waiting,
+            member: steamworks::SteamId::from_raw(99),
+            success: true,
+        });
+        for (lobby, success) in [(active, true), (closed, false)] {
+            search.update(LobbyDataUpdate {
+                lobby,
+                member: steamworks::SteamId::from_raw(lobby.raw()),
+                success,
+            });
+        }
+        assert_eq!(search.finish(&[closed, public, active]), [active, public]);
+    }
 
     #[test]
     fn room_listing_reports_invite_mode_and_checks_owner_and_membership_limits() {

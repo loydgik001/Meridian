@@ -27,7 +27,7 @@ impl Provider for SteamProvider {
         if action == AccountAction::Logout {
             return Err("protocol");
         }
-        let account = steam::account_name();
+        let account = account::account_name();
         if action == AccountAction::Login && account.is_none() {
             emit(Event::Authorize {
                 url: "steam://open/main".into(),

@@ -23,7 +23,9 @@ $manifest = (Resolve-Path ./package/demo/plugin.toml).Path
 {"protocol":1,"plugin":"demo","role":"host","config":{"nickname":"Alex"}}
 ```
 
-持续读取引擎输出。`profile` 返回已保存的配置，`phase` 报告会话阶段。引擎转发插件的 `ready` 时加入 `phase`、`started`（Unix 毫秒时间戳）和 `canInvite`。此时可发送 `{"command":"chat","text":"hello"}`。引擎还会按需报告共享中的端口 `sharing`、联机历史 `history` 和提示 `notice`。关闭引擎标准输入可结束会话。
+持续读取引擎输出，`phase` 报告会话阶段。引擎收到有效的 `ready` 后才保存本次启动配置。保存成功时先用 `profile.saved` 返回配置，启用联机历史时再发送 `history`。保存失败时发送 `notice`。随后引擎转发 `ready`，并加入 `phase`、`started`（Unix 毫秒时间戳）和 `canInvite`。
+
+客户端收到 `ready` 后可发送 `{"command":"chat","text":"hello"}`。引擎通过 `sharing` 报告共享中的端口。关闭引擎标准输入可结束会话。
 
 ### 引擎动作
 
@@ -36,9 +38,12 @@ $manifest = (Resolve-Path ./package/demo/plugin.toml).Path
 | `preferences DATA`、`adapter DATA` | 输入整份核心设置或共享网卡设置对象，返回保存值。 |
 | `history DATA` | 输入 `{"time":123}` 删除相应时间戳的记录，或输入 `{"all":true}` 清空记录，返回 `items`。 |
 | `enable FILE DATA` | 输入 `{"enabled":true}` 或 `{"enabled":false}`，返回 `disabled` 列表。 |
+| `options FILE DATA` | 直接输入整份插件设置，如 `{"nickname":"Alex"}`。省略的字段使用默认值，房间字段或未知键会触发 `config` 错误。返回 `saved`。 |
 | `save FILE DATA`、`configure FILE DATA` | 输入会话配置，返回 `saved`。`save` 可省略秘密字段，`configure` 按启动要求校验。 |
 | `preset FILE DATA`、`forget FILE DATA` | `preset` 在配置中附带 `name` 保存命名预设。`forget` 输入 `{"name":"Coop"}` 删除预设。 |
 | `ACTION FILE DATA` | `ACTION` 可为 `account`、`login`、`logout`、`browse` 或 `relays`。中转查询使用已保存的账号模式，也可追加 `anonymous` 或 `client` 指定本次身份。 |
+
+`options` 同时处理房主和加入者的设置，跳过 `secret` 字段。引擎将设置合并到现有配置，沿用原角色，按 `rememberRoom` 和 `rememberPorts` 处理房间草稿和端口计划。
 
 ## 插件入口和消息格式
 
@@ -58,6 +63,8 @@ $manifest = (Resolve-Path ./package/demo/plugin.toml).Path
 | `browse` | `rooms.items` 最多 50 项。每项含 `id`、`name`、`host`、`code`、`count`、`limit`、`locked`、`friend`。可选 `mode` 必须是清单中的模式值。 | 25 秒 |
 | `relays` | `relays.items` 最多 512 项。每项含 `id`、`name` 和毫秒延迟 `ping`，未测得时为 `null`。匿名查询设置 `FLSL_ANONYMOUS=1`。 | 55 秒 |
 
+Steam 插件在 `browse` 时优先列出刷新成功的好友房间，再合并公开列表并按房间 ID 去重。刷新超时的房间仅在公开列表中也出现时才会列出。Steam 明确报告刷新失败的房间会被排除。
+
 ## 端口共享与局域网
 
 假设 `bridge` 使用[双模式清单片段](Plugins.md)，自行实现房间。客户端用 `plan` 指定房主手动规则、跟踪程序的绝对路径和排除范围。下面将游戏的 UDP 27015 共享为 UDP 27016。
@@ -72,14 +79,20 @@ $manifest = (Resolve-Path ./package/demo/plugin.toml).Path
 {"protocol":1,"plugin":"bridge","role":"host","config":{"mode":"ports"},"ports":[{"protocol":"udp","address":"127.0.0.1","port":27015,"exposed":27016}],"purposes":{"invite_code":"invite"},"forwarding":{"implementation":"core","tcp":true,"udp":true,"approval":true,"remapping":true}}
 ```
 
-`port` 是游戏服务端口，`exposed` 是加入者看到的端口。地址使用回环、私有或链路本地 IPv4。端口范围为 1–65535，协议和共享端口的组合须唯一。最多跟踪 32 个程序并共享 128 个端口。房主插件就绪后报告邀请码和地址，`peers.count` 为其他玩家数。
+`port` 是游戏服务端口，`exposed` 是加入者看到的端口。地址使用回环、私有或链路本地 IPv4。端口范围为 1–65535，协议和共享端口的组合须唯一，最多共享 128 个端口。
+
+只有端口共享模式下的房主可更新已保存的端口计划。核心设置 `trackGame` 默认开启。可选字段 `plan.gameTrack` 指定仅本次会话跟踪的游戏 EXE 绝对路径。引擎保存配置和预设时会省略该字段。`gameTrack` 与 `track` 合计最多 32 条 EXE 绝对路径。Windows 下匹配时忽略大小写，`/` 和 `\` 等效。
+
+房主插件就绪后报告邀请码和地址，`peers.count` 为其他玩家数。
 
 ```jsonl
 {"event":"ready","code":"EXAMPLE","address":"127.0.0.1"}
 {"event":"peers","count":1}
 ```
 
-会话中客户端可用 `{"command":"plan","plan":{"manual":[],"track":[],"exclude":""}}` 替换整份计划。端口有变化时，引擎将完整列表发给插件，`{"command":"ports","ports":[]}` 撤回全部端口。
+会话中房主可用 `{"command":"plan","plan":{"manual":[],"track":[],"gameTrack":"C:/Games/Game.exe","exclude":""}}` 替换整份计划。端口有变化时，引擎将完整列表发给插件，`{"command":"ports","ports":[]}` 撤回全部端口。定期扫描进程失败时，引擎沿用上次的端口列表并继续重试。每轮连续失败仅报告一次 `{"event":"notice","code":"processes"}`。
+
+使用 SDK 转发时，如果同一共享 TCP 端口改指其他地址或端口，SDK 会关闭旧连接，新连接转到新目标。房主端与单个加入者在每个共享 TCP 端口上最多同时转发 128 条连接，超限时 SDK 会拒绝新连接。
 
 ### 加入方绑定
 

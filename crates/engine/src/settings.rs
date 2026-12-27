@@ -85,7 +85,7 @@ impl Default for Core {
             avatars: true,
             remember_room: true,
             remember_ports: RememberPorts::All,
-            track_game: false,
+            track_game: true,
             hide_temporary: false,
             track_seconds: 2,
             exclude_tcp: String::new(),
@@ -123,6 +123,19 @@ pub struct Profile {
 }
 
 impl Settings {
+    pub fn save(&mut self, manifest: &crate::manifest::Manifest, mut profile: Profile) -> Profile {
+        manifest.restore(&mut profile, &self.core, false);
+        // Only a host in port-sharing mode owns the stored port selection.
+        if (profile.role == Role::Join || !manifest.forwarding.enabled())
+            && let Some(previous) = self.plugins.get(&manifest.id)
+        {
+            profile.plan = self.core.remembered(previous.plan.clone());
+        }
+        self.selected.clone_from(&manifest.id);
+        self.plugins.insert(manifest.id.clone(), profile.clone());
+        profile
+    }
+
     pub fn record(&mut self, entry: &HistoryEntry, first: bool) {
         if !self.core.history
             || (!first && !self.history.iter().any(|item| item.time == entry.time))

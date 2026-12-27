@@ -8,6 +8,9 @@ use std::{collections::HashSet, path::Path};
 pub struct Plan {
     pub manual: Vec<Backend>,
     pub track: Vec<String>,
+    // The selected game's executable belongs to this session, not to the plugin profile.
+    #[serde(default, skip_serializing, rename = "gameTrack")]
+    pub game_track: Option<String>,
     pub exclude: String,
 }
 
@@ -42,7 +45,12 @@ pub struct Selection {
 }
 
 impl Selection {
-    pub fn new(plan: Plan, core: &crate::settings::Core, forwarding: Forwarding) -> Result<Self> {
+    pub fn new(
+        mut plan: Plan,
+        core: &crate::settings::Core,
+        forwarding: Forwarding,
+    ) -> Result<Self> {
+        plan.track.extend(plan.game_track);
         Backend::validate(&plan.manual)?;
         if plan
             .manual
@@ -59,7 +67,7 @@ impl Selection {
         Ok(Self {
             forwarding,
             manual: plan.manual,
-            track: plan.track.into_iter().map(|s| s.to_lowercase()).collect(),
+            track: plan.track.into_iter().map(|s| path_key(&s)).collect(),
             exclude: exclusions(&plan.exclude)?,
             tcp: exclusions(&core.exclude_tcp)?,
             udp: exclusions(&core.exclude_udp)?,
@@ -81,7 +89,7 @@ impl Selection {
     fn merge(&self, processes: Vec<Process>) -> Vec<Backend> {
         let mut result = self.manual.clone();
         for owner in processes {
-            if !self.track.contains(&owner.path.to_lowercase()) {
+            if !self.track.contains(&path_key(&owner.path)) {
                 continue;
             }
             for port in owner.ports {
@@ -114,6 +122,11 @@ impl Selection {
     }
 }
 
+fn path_key(path: &str) -> String {
+    path.replace('/', std::path::MAIN_SEPARATOR_STR)
+        .to_lowercase()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -136,13 +149,28 @@ mod tests {
         }
     }
     #[test]
+    fn automatic_tracking_is_never_saved_in_a_profile_or_preset() {
+        let plan: Plan = serde_json::from_str(r#"{"manual":[],"track":["C:/server.exe"],"gameTrack":"C:/games/game.exe","exclude":""}"#).unwrap();
+        assert_eq!(plan.game_track.as_deref(), Some("C:/games/game.exe"));
+        let restored: Plan = toml::from_str(&toml::to_string(&plan).unwrap()).unwrap();
+        assert!(restored.game_track.is_none());
+        assert_eq!(restored.track, ["C:/server.exe"]);
+        assert!(
+            serde_json::to_value(plan)
+                .unwrap()
+                .get("gameTrack")
+                .is_none()
+        );
+    }
+    #[test]
     fn follows_path_reopens_with_new_ports_and_keeps_explicit_remap() {
         let mut manual = port(1234);
         manual.exposed = 8888.try_into().unwrap();
         let selection = Selection::new(
             Plan {
                 manual: vec![manual.clone()],
-                track: vec!["C:/Games/Game.exe".into()],
+                track: vec![],
+                game_track: Some("C:/Games/Game.exe".into()),
                 exclude: "9000-9010,7000".into(),
             },
             &Default::default(),
@@ -159,7 +187,7 @@ mod tests {
         );
         for n in [2200, 3300] {
             assert_eq!(
-                selection.merge(vec![game("c:/games/game.exe", n)]),
+                selection.merge(vec![game(r"c:\games\game.exe", n)]),
                 vec![port(n), manual.clone()]
             );
         }

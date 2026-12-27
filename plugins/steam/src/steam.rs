@@ -7,13 +7,12 @@ use multiplayer_sdk::{
 };
 use std::{rc::Rc, time::Duration};
 use steamworks::{
-    Client, SteamError, SteamId,
+    SteamError, SteamId,
     networking_sockets::{NetConnection, NetworkingSockets},
     networking_types::{
         AppNetConnectionEnd, ListenSocketEvent, NetConnectionEnd,
         NetworkingConnectionState as State, SendFlags,
     },
-    sys,
 };
 use tokio::{
     sync::{mpsc, oneshot},
@@ -23,14 +22,6 @@ use tokio::{
 
 pub(crate) const APP_ID: u32 = 480;
 pub(crate) const TICK: Duration = Duration::from_millis(4);
-
-pub fn account_name() -> Option<String> {
-    if !unsafe { sys::SteamAPI_IsSteamRunning() } {
-        return None;
-    }
-    let client = Client::init_app(APP_ID).ok()?;
-    client.user().logged_on().then(|| client.friends().name())
-}
 
 pub async fn prepare(request: &Request) -> Result<Session> {
     let invite = match request.role {

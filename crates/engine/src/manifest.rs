@@ -180,8 +180,8 @@ impl Field {
         Ok(())
     }
 
-    fn active(&self, role: Role, config: &HashMap<String, String>) -> bool {
-        self.role.is_none_or(|r| r == role)
+    fn active(&self, role: Option<Role>, config: &HashMap<String, String>) -> bool {
+        (role.is_none() || self.role.is_none() || self.role == role)
             && self.when.iter().all(|(k, v)| config.get(k) == Some(v))
     }
 
@@ -265,7 +265,7 @@ pub fn validate_adapter(settings: &BTreeMap<String, String>) -> Result<()> {
 
 fn apply_adapter(request: &mut Request, settings: &BTreeMap<String, String>, default_mtu: u16) {
     for field in ADAPTER_FIELDS.iter() {
-        if field.active(request.role, &request.config) {
+        if field.active(Some(request.role), &request.config) {
             let value = settings.get(&field.key).unwrap_or(&field.default);
             let value = if field.key == "mtu" && value.is_empty() {
                 default_mtu.to_string()
@@ -457,12 +457,17 @@ impl Manifest {
         }
     }
 
-    pub fn forget_room(&self, config: &mut HashMap<String, String>) {
-        for field in &self.fields {
-            if field.scope == Some(Scope::Room) {
-                config.remove(&field.key);
-            }
-        }
+    pub fn merge_options(
+        &self,
+        profile: &mut crate::settings::Profile,
+        options: HashMap<String, String>,
+    ) {
+        profile.config.retain(|key, _| {
+            self.fields
+                .iter()
+                .any(|f| f.scope == Some(Scope::Room) && f.key == *key)
+        });
+        profile.config.extend(options);
     }
 
     pub fn load(path: &Path) -> Result<Self> {
@@ -563,35 +568,54 @@ impl Manifest {
         {
             return Err("protocol");
         }
+        self.values(&mut request.config, Some(request.role), saving)
+    }
+
+    pub fn options(&self, mut values: HashMap<String, String>) -> Result<HashMap<String, String>> {
+        self.values(&mut values, None, true)
+    }
+
+    fn values(
+        &self,
+        values: &mut HashMap<String, String>,
+        role: Option<Role>,
+        saving: bool,
+    ) -> Result<HashMap<String, String>> {
         let mut saved = HashMap::new();
         let mut active = HashMap::new();
         for field in &self.fields {
-            let value = request
-                .config
+            if role.is_none() && field.scope == Some(Scope::Room) {
+                continue;
+            }
+            let value = values
                 .remove(&field.key)
                 .unwrap_or_else(|| field.default.clone());
             if saving
                 && (field.kind == Kind::Secret
-                    || value.is_empty() && field.role == Some(Role::Join))
+                    || role.is_some() && value.is_empty() && field.role == Some(Role::Join))
             {
                 continue;
             }
-            let visible = field.active(request.role, &active);
-            if visible && !field.accepts(&value) {
+            let visible = field.active(role, &active);
+            let valid = field.accepts(&value);
+            if visible && !valid {
                 return Err(if matches!(field.kind, Kind::Port) {
                     "ports"
                 } else {
                     "config"
                 });
             }
-            if field.kind != Kind::Secret && field.accepts(&value) {
+            if field.kind != Kind::Secret && valid {
                 saved.insert(field.key.clone(), value.clone());
             }
             if visible {
                 active.insert(field.key.clone(), value);
             }
         }
-        request.config = active;
+        if role.is_none() && !values.is_empty() {
+            return Err("config");
+        }
+        *values = active;
         Ok(saved)
     }
 }
@@ -599,6 +623,53 @@ impl Manifest {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn options_and_joining_do_not_replace_host_ports_or_room_drafts() {
+        use crate::{
+            plan::Plan,
+            settings::{Profile, Settings},
+        };
+        let plugin: Manifest = toml::from_str(
+            r#"
+            protocol = 1
+            id = "custom"
+            name = "name"
+            description = "description"
+            entry = {type="exe", path="test.exe"}
+            forwarding = {tcp=true}
+            fields = [
+                { key="player", kind="text", label="name" },
+                { key="token", kind="secret", label="token" },
+                { key="title", kind="text", label="title", role="host", scope="room" }
+            ]
+        "#,
+        )
+        .unwrap();
+        let mut settings = Settings::default();
+        let mut profile = Profile {
+            role: Role::Host,
+            config: BTreeMap::from([("title".into(), "Match".into())]),
+            plan: Plan {
+                track: vec!["C:/game.exe".into()],
+                ..Default::default()
+            },
+        };
+        let mut options = HashMap::from([
+            ("player".into(), "Alex".into()),
+            ("token".into(), "secret".into()),
+        ]);
+        plugin.merge_options(&mut profile, plugin.options(options.clone()).unwrap());
+        assert_eq!(profile.config["title"], "Match");
+        assert_eq!(profile.config["player"], "Alex");
+        assert!(!profile.config.contains_key("token"));
+        options.insert("title".into(), "Draft".into());
+        assert_eq!(plugin.options(options).unwrap_err(), "config");
+        let mut join = settings.save(&plugin, profile);
+        join.role = Role::Join;
+        join.plan = Plan::default();
+        assert_eq!(settings.save(&plugin, join).plan.track, ["C:/game.exe"]);
+    }
+
     #[test]
     fn config_is_scoped_by_role_and_choice_and_excludes_secrets() {
         let m: Manifest = toml::from_str(

@@ -100,6 +100,7 @@ pub struct Session {
     selection: Option<Selection>,
     phase: Phase,
     entry: HistoryEntry,
+    pending_profile: Option<Profile>,
     invitations: Invitations,
     offered: HashSet<Endpoint>,
     members: HashMap<String, MemberRole>,
@@ -148,6 +149,7 @@ impl Session {
             selection,
             phase: Phase::Idle,
             entry,
+            pending_profile: None,
             invitations: Invitations::default(),
             offered: HashSet::new(),
             members: HashMap::new(),
@@ -163,15 +165,27 @@ impl Session {
         println!("{}", json!({"event":"phase","phase":phase}));
     }
 
-    fn remember(&self, first: bool) {
-        if !self.core.history {
+    fn remember(&mut self, first: bool) {
+        let profile = self.pending_profile.take();
+        if !self.core.history && profile.is_none() {
             return;
         }
         match Settings::update(&self.root, |s| {
-            s.record(&self.entry, first);
-            s.history.clone()
+            let saved = profile.map(|values| s.save(&self.manifest, values));
+            let history = self.core.history.then(|| {
+                s.record(&self.entry, first);
+                s.history.clone()
+            });
+            (saved, history)
         }) {
-            Ok(items) => println!("{}", json!({"event":"history","items":items})),
+            Ok((saved, history)) => {
+                if let Some(saved) = saved {
+                    println!("{}", json!({"event":"profile","saved":saved}));
+                }
+                if let Some(items) = history {
+                    println!("{}", json!({"event":"history","items":items}));
+                }
+            }
             Err(code) => notice(code),
         }
     }
@@ -235,11 +249,11 @@ impl Session {
             .duration_since(UNIX_EPOCH)
             .map_err(|_| "runtime")?
             .as_millis() as u64;
+        self.remember(true);
         println!(
             "{}",
             json!({"event":"ready","phase":self.phase,"started":self.entry.time,"canInvite":self.invitations.available,"code":code,"address":address})
         );
-        self.remember(true);
         Ok(())
     }
 
@@ -475,7 +489,13 @@ impl Session {
         send(input, &command).await
     }
 
-    pub async fn run(&mut self, input: &mut ChildStdin, output: ChildStdout) -> Result<()> {
+    pub async fn run(
+        &mut self,
+        input: &mut ChildStdin,
+        output: ChildStdout,
+        profile: Profile,
+    ) -> Result<()> {
+        self.pending_profile = Some(profile);
         self.transition(Phase::Starting);
         let mut reader = BufReader::new(output).take(MAX_LINE + 1);
         let (tx, mut commands) = mpsc::channel(8);
@@ -494,6 +514,7 @@ impl Session {
             sharing(&self.request.ports);
         }
         send(input, &self.request).await?;
+        let mut scan_failed = false;
         let mut line = Vec::new();
         loop {
             tokio::select! {
@@ -501,7 +522,14 @@ impl Session {
                     return Err("timeout");
                 }
                 _ = refresh.tick(), if self.phase == Phase::Active && self.selection.as_ref().is_some_and(Selection::tracking) => {
-                    update_ports(input, &mut self.request, self.selection.as_ref().unwrap()).await?;
+                    match update_ports(input, &mut self.request, self.selection.as_ref().unwrap()).await {
+                        Err("processes") => {
+                            if !scan_failed { notice("processes"); }
+                            scan_failed = true;
+                        }
+                        Err(code) => return Err(code),
+                        Ok(()) => scan_failed = false,
+                    }
                 }
                 command = commands.recv() => {
                     let Some(command) = command else { return Ok(()); };
@@ -713,19 +741,27 @@ mod tests {
         let mut request:Request=serde_json::from_value(json!({
             "protocol":1,"plugin":"custom","role":"host","config":{"title":"Room","pin":"dont-store"}
         })).unwrap();
-        manifest.configure(&mut request, false).unwrap();
+        let saved = manifest.configure(&mut request, false).unwrap();
         let mut session =
             Session::new(root.clone(), manifest, Core::default(), request, None, None).unwrap();
+        session.pending_profile = Some(Profile {
+            role: Role::Host,
+            config: saved.into_iter().collect(),
+            plan: Plan::default(),
+        });
         session.transition(Phase::Starting);
         assert!(session.event(Event::Peers { count: 1 }).is_err());
         assert!(Settings::read(&root).unwrap().history.is_empty());
+        assert!(Settings::read(&root).unwrap().plugins.is_empty());
         session
             .event(Event::Ready {
                 address: "localhost".into(),
                 code: Some("only-on-wire".into()),
             })
             .unwrap();
-        let history = Settings::read(&root).unwrap().history;
+        let state = Settings::read(&root).unwrap();
+        assert_eq!(state.plugins["custom"].config["title"], "Room");
+        let history = state.history;
         assert_eq!(history[0].room, "Room");
         assert!(
             session

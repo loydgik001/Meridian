@@ -8,12 +8,10 @@ use std::{
     net::Ipv4Addr,
     num::NonZeroU16,
     sync::{Arc, atomic::AtomicU32},
-    time::Duration,
 };
 use tokio::{
     net::{TcpListener, UdpSocket},
     sync::mpsc,
-    time::timeout,
 };
 
 /// Owns this session's offers, decisions, listeners, and active game flows.
@@ -237,17 +235,6 @@ impl Forward {
                 listen_udp(UdpSocket::bind(local).await?, port, out, rx, next),
             ),
         })
-    }
-
-    async fn close(mut self) {
-        // Let TCP tell the host which flows ended before releasing the listener.
-        drop(self.input);
-        if timeout(Duration::from_secs(1), self.worker.join_next())
-            .await
-            .is_err()
-        {
-            self.worker.shutdown().await;
-        }
     }
 }
 

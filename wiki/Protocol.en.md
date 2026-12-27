@@ -23,7 +23,9 @@ Write a single request line to the `start` process. Set `role` to `host` or `joi
 {"protocol":1,"plugin":"demo","role":"host","config":{"nickname":"Alex"}}
 ```
 
-Read engine output continuously. The `profile` event returns the saved configuration and `phase` reports the session stage. When forwarding the plugin's `ready` event, the engine adds `phase`, `started` (Unix milliseconds) and `canInvite`. You can now send `{"command":"chat","text":"hello"}`. The engine also reports active ports in `sharing`, session history in `history` and notifications in `notice`. Close the engine's stdin to end the session.
+Read engine output continuously. The `phase` event reports the session stage. The engine saves the startup configuration only after accepting the plugin's `ready` event. On success it returns the configuration in `profile.saved`, followed by `history` if session history is enabled. If saving fails, it emits `notice`. It then forwards `ready` with `phase`, `started` (Unix milliseconds) and `canInvite`.
+
+After receiving `ready`, the client can send `{"command":"chat","text":"hello"}`. The engine reports active ports in `sharing`. Close the engine's stdin to end the session.
 
 ### Engine actions
 
@@ -36,9 +38,12 @@ Prefix these arguments with `multiplayer_engine.exe`. In the table, `DATA` is th
 | `preferences DATA`, `adapter DATA` | Send the complete core settings or shared adapter settings object and receive the saved values. |
 | `history DATA` | Send `{"time":123}` to remove the entry with that timestamp or `{"all":true}` to clear history. Returns `items`. |
 | `enable FILE DATA` | Send `{"enabled":true}` or `{"enabled":false}` and receive the `disabled` list. |
+| `options FILE DATA` | Send the complete plugin settings object directly, such as `{"nickname":"Alex"}`. Omitted fields use their defaults. Room fields and unknown keys cause a `config` error. Returns `saved`. |
 | `save FILE DATA`, `configure FILE DATA` | Send session configuration and receive `saved`. The `save` action accepts omitted secrets. The `configure` action validates the request as for startup. |
 | `preset FILE DATA`, `forget FILE DATA` | For `preset`, include `name` in the configuration to save a named preset. For `forget`, send `{"name":"Coop"}` to remove it. |
 | `ACTION FILE DATA` | `ACTION` can be `account`, `login`, `logout`, `browse` or `relays`. Relay queries use the saved account mode. Append `anonymous` or `client` to override it for this query. |
+
+The `options` action handles settings for both roles and skips `secret` fields. The engine merges the settings into the existing profile, keeps its role and applies `rememberRoom` and `rememberPorts` to the room draft and port plan.
 
 ## Plugin entry and framing
 
@@ -58,6 +63,8 @@ The query process reads the action from its arguments, writes the result to stdo
 | `browse` | Up to 50 entries in `rooms.items`. Each contains `id`, `name`, `host`, `code`, `count`, `limit`, `locked` and `friend`. Optional `mode` must match a mode value from the manifest. | 25 s |
 | `relays` | Up to 512 entries in `relays.items`. Each contains `id`, `name` and `ping` in milliseconds or `null` if unknown. Anonymous queries set `FLSL_ANONYMOUS=1`. | 55 s |
 
+For `browse`, the Steam plugin lists successfully refreshed friend rooms first, then merges public results by room ID. A room whose refresh times out appears only if the public list also includes it. The plugin excludes rooms for which Steam explicitly reports a failed refresh.
+
 ## Port sharing and LAN
 
 Assume `bridge` uses the [dual-mode manifest fragment](Plugins.en.md) and implements its own rooms. The client supplies manual host rules, absolute paths to tracked programs and exclusions in `plan`. This example exposes game port UDP 27015 as UDP 27016.
@@ -72,14 +79,20 @@ The engine resolves the port plan, selects fields visible to the current role an
 {"protocol":1,"plugin":"bridge","role":"host","config":{"mode":"ports"},"ports":[{"protocol":"udp","address":"127.0.0.1","port":27015,"exposed":27016}],"purposes":{"invite_code":"invite"},"forwarding":{"implementation":"core","tcp":true,"udp":true,"approval":true,"remapping":true}}
 ```
 
-The game listens on `port` and the guest sees `exposed`. Use a loopback, private or link-local IPv4 address. Ports range from 1 to 65535. Each protocol and exposed port pair must be unique. A plan can track 32 programs and share 128 ports. Once ready, the host plugin reports an invite code and address. The `peers.count` value counts other players.
+The game listens on `port` and the guest sees `exposed`. Use a loopback, private or link-local IPv4 address. Ports range from 1 to 65535. Each protocol and exposed port pair must be unique. A plan can share up to 128 ports.
+
+Only a host in port-sharing mode can update the saved port plan. The core setting `trackGame` defaults to `true`. The optional `plan.gameTrack` field specifies the absolute path to a single game executable to track for this session only. The engine omits this field from saved profiles and presets. Together, `gameTrack` and `track` accept up to 32 absolute EXE paths. On Windows, the engine matches paths case-insensitively and treats `/` and `\` as equivalent.
+
+Once ready, the host plugin reports an invite code and address. The `peers.count` value counts other players.
 
 ```jsonl
 {"event":"ready","code":"EXAMPLE","address":"127.0.0.1"}
 {"event":"peers","count":1}
 ```
 
-During the session the client can replace the plan with `{"command":"plan","plan":{"manual":[],"track":[],"exclude":""}}`. When endpoints change, the engine sends the entire list to the plugin. The command `{"command":"ports","ports":[]}` withdraws all ports.
+During the session the host can replace the entire plan with `{"command":"plan","plan":{"manual":[],"track":[],"gameTrack":"C:/Games/Game.exe","exclude":""}}`. When endpoints change, the engine sends the entire list to the plugin. The command `{"command":"ports","ports":[]}` withdraws all ports. If a periodic process scan fails, the engine keeps the last port list and retries. It reports `{"event":"notice","code":"processes"}` once per series of consecutive failures.
+
+When a shared TCP port points to a different address or port, the SDK closes existing connections and routes new ones to the new target. The host forwards up to 128 simultaneous TCP connections per guest per shared port. At that limit the SDK rejects new connections.
 
 ### Guest bindings
 

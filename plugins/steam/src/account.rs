@@ -13,9 +13,36 @@ use std::{
 };
 use steamworks::{
     CallbackResult, Client, QUERY_PORT_SHARED, Server, ServerMode, SteamId,
-    networking_sockets::NetworkingSockets,
+    networking_sockets::NetworkingSockets, sys,
 };
 use tokio::time::{interval, timeout};
+
+// Client::init_app uses SteamAPI_InitFlat. The Rust accessors only debug-assert
+// their interface pointers, which can still be null while Steam is starting.
+pub(crate) fn desktop_client() -> Result<Client> {
+    if !unsafe { sys::SteamAPI_IsSteamRunning() } {
+        return Err("steam");
+    }
+    let client = Client::init_app(APP_ID).map_err(|_| "steam")?;
+    if unsafe { sys::SteamAPI_SteamUser_v023().is_null() } || !client.user().logged_on() {
+        return Err("steam");
+    }
+    Ok(client)
+}
+
+pub(crate) fn social_client() -> Result<(Client, u64)> {
+    let client = desktop_client()?;
+    let id = client.user().steam_id().raw();
+    if !is_user(id) || unsafe { sys::SteamAPI_SteamFriends_v018().is_null() } {
+        return Err("steam");
+    }
+    Ok((client, id))
+}
+
+pub(crate) fn account_name() -> Option<String> {
+    let (client, id) = social_client().ok()?;
+    Some(player_name(client.friends().name(), id))
+}
 
 pub(crate) struct Login {
     pub id: u64,
@@ -30,9 +57,11 @@ impl Login {
         if request.value("anonymous") == Ok("true") {
             return Self::anonymous(request.value("guestName").unwrap_or("").trim()).await;
         }
-        let client = Client::init_app(APP_ID).map_err(|_| "steam")?;
-        let id = client.user().steam_id().raw();
-        if !client.user().logged_on() || !is_user(id) {
+        let (client, id) = social_client()?;
+        if unsafe {
+            sys::SteamAPI_SteamNetworkingSockets_SteamAPI_v012().is_null()
+                || sys::SteamAPI_SteamUtils_v010().is_null()
+        } {
             return Err("steam");
         }
         Ok(Self {

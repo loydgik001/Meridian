@@ -259,7 +259,27 @@ async fn supervise() -> Result<()> {
         println!("{}", json!({"disabled":disabled}));
         return Ok(());
     }
-    let mut settings = Settings::read(&root)?;
+    if action == "options" {
+        let values =
+            serde_json::from_str(&read_line()?.ok_or("protocol")?).map_err(|_| "config")?;
+        let options = manifest.options(values)?;
+        let saved = Settings::update(&root, |s| {
+            let profile = s
+                .plugins
+                .entry(manifest.id.clone())
+                .or_insert_with(|| Profile {
+                    role: Role::Host,
+                    config: Default::default(),
+                    plan: Plan::default(),
+                });
+            manifest.merge_options(profile, options);
+            manifest.restore(profile, &s.core, false);
+            profile.clone()
+        })?;
+        println!("{}", json!({"saved":saved}));
+        return Ok(());
+    }
+    let settings = Settings::read(&root)?;
     if settings.disabled.contains(&manifest.id) && action != "save" {
         return Err("config");
     }
@@ -332,63 +352,43 @@ async fn supervise() -> Result<()> {
     if !request.ports.is_empty() {
         return Err("protocol");
     }
-    let mut saved = manifest.configure(&mut request, action == "save" || preset.is_some())?;
-    let supports_ports = manifest.forwarding.enabled();
+    if action != "configure" && action != "save" && action != "start" && preset.is_none() {
+        return Err("protocol");
+    }
+    let saved = manifest.configure(&mut request, action == "save" || preset.is_some())?;
     manifest.select_transport(&mut request, &settings.adapter);
     let core = settings.core;
-    let plan = if manifest.forwarding.enabled() {
+    let hosting_ports = manifest.forwarding.enabled() && request.role == Role::Host;
+    let plan = if hosting_ports {
         plan.map(serde_json::from_value)
             .transpose()
             .map_err(|_| "ports")?
             .unwrap_or_default()
-    } else if supports_ports && preset.is_none() {
-        // Switching to a LAN room suspends the port plan without losing previously saved selections.
-        settings
-            .plugins
-            .remove(&manifest.id)
-            .map(|p| p.plan)
-            .unwrap_or_default()
     } else {
         Plan::default()
     };
-    let selection = if manifest.forwarding.enabled() {
-        let validated = Selection::new(plan.clone(), &core, manifest.forwarding)?;
-        (request.role == Role::Host).then_some(validated)
-    } else {
-        None
+    let selection = hosting_ports
+        .then(|| Selection::new(plan.clone(), &core, manifest.forwarding))
+        .transpose()?;
+    let profile = Profile {
+        role: request.role,
+        config: saved.into_iter().collect(),
+        plan,
     };
-    if action == "configure" || action == "save" || action == "start" || preset.is_some() {
-        if preset.is_none() && !core.remember_room {
-            manifest.forget_room(&mut saved);
-        }
-        let profile = Profile {
-            role: request.role,
-            config: saved.into_iter().collect(),
-            plan: if preset.is_some() {
-                plan
-            } else {
-                core.remembered(plan)
-            },
-        };
+    if let Some(name) = preset {
         Settings::update(&root, |s| {
-            if let Some(name) = preset {
-                s.presets
-                    .entry(manifest.id.clone())
-                    .or_default()
-                    .insert(name, profile.clone());
-            } else {
-                s.selected.clone_from(&manifest.id);
-                s.plugins.insert(manifest.id.clone(), profile.clone());
-            }
+            s.presets
+                .entry(manifest.id.clone())
+                .or_default()
+                .insert(name, profile.clone());
         })?;
-        if action != "start" {
-            println!("{}", json!({"saved":profile}));
-            return Ok(());
-        }
-        println!("{}", json!({"event":"profile","saved":profile}));
+        println!("{}", json!({"saved":profile}));
+        return Ok(());
     }
     if action != "start" {
-        return Err("protocol");
+        let saved = Settings::update(&root, |s| s.save(&manifest, profile))?;
+        println!("{}", json!({"saved":saved}));
+        return Ok(());
     }
     let mut session = Session::new(root, manifest, core, request, selection, game)?;
     own_process_tree()?;
@@ -398,7 +398,9 @@ async fn supervise() -> Result<()> {
         .spawn()
         .map_err(|_| "launch")?;
     let mut input = plugin.stdin.take().unwrap();
-    let result = session.run(&mut input, plugin.stdout.take().unwrap()).await;
+    let result = session
+        .run(&mut input, plugin.stdout.take().unwrap(), profile)
+        .await;
     session.transition(Phase::Stopping);
     drop(input);
     if timeout(Duration::from_secs(3), plugin.wait())
