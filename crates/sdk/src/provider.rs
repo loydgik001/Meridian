@@ -36,15 +36,25 @@ impl AccountAction {
         }
     }
 }
-impl TryFrom<&str> for AccountAction {
-    type Error = &'static str;
-    fn try_from(value: &str) -> Result<Self> {
+
+impl std::str::FromStr for AccountAction {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self> {
         match value {
             "account" => Ok(Self::Account),
             "login" => Ok(Self::Login),
             "logout" => Ok(Self::Logout),
             _ => Err("protocol"),
         }
+    }
+}
+
+impl TryFrom<&str> for AccountAction {
+    type Error = &'static str;
+
+    fn try_from(value: &str) -> Result<Self> {
+        value.parse()
     }
 }
 
@@ -137,7 +147,7 @@ pub fn dispatch<F: Future<Output = Result<()>>>(
                 items: provider.relays().await?,
             },
             action => {
-                let Identity { online, name } = provider.account(action.try_into()?).await?;
+                let Identity { online, name } = provider.account(action.parse()?).await?;
                 Event::Account { online, name }
             }
         };
