@@ -1,0 +1,28 @@
+[package]
+name = "multiplayer_sdk"
+version.workspace = true
+description = "Meridian plugin protocol and optional room, port forwarding and virtual LAN services"
+repository.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "lan_adapter"
+path = "src/bin/lan_adapter.rs"
+required-features = ["lan"]
+
+[features]
+lan = ["dep:uuid", "dep:wintun", "dep:windows-sys", "tokio/io-util", "tokio/net", "tokio/time"]
+room = ["dep:ring", "tokio/time"]
+forwarding = ["tokio/io-util", "tokio/net", "tokio/time"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt", "sync"] }
+ring = { version = "0.17.14", optional = true }
+uuid = { version = "1", features = ["v4"], optional = true }
+
+[target.'cfg(windows)'.dependencies]
+wintun = { version = "0.5.1", optional = true }
+windows-sys = { version = "0.59", optional = true, features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }

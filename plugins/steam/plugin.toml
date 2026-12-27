@@ -1,0 +1,287 @@
+protocol = 1
+id = "steam"
+version = "0.1.0"
+name = "plugin_name"
+description = "plugin_description"
+icon = "icon.png"
+
+[capabilities]
+friends = true
+avatars = true
+lobby_browser = true
+relay_selection = true
+
+[room]
+implementation = "core"
+chat = true
+members = true
+password = true
+moderation = true
+
+[forwarding]
+implementation = "core"
+tcp = true
+udp = true
+approval = true
+remapping = true
+
+[lan]
+implementation = "core"
+default_mtu = 1280
+when = { mode = "lan" }
+
+[entry]
+type = "exe"
+path = "meridian_steam.exe"
+
+[account]
+provider = "steam"
+mode = "client"
+name = "account_name"
+anonymous = "anonymous"
+
+[[fields]]
+key = "mode"
+kind = "choice"
+label = "network_mode"
+scope = "settings"
+default = "ports"
+choices = { ports = "mode_ports", lan = "mode_lan" }
+hint = "hint_mode"
+
+[[fields]]
+key = "anonymous"
+kind = "toggle"
+label = "field_anonymous"
+default = "false"
+hint = "hint_anonymous"
+group = "group_identity"
+
+[[fields]]
+key = "guestName"
+kind = "text"
+label = "field_guest"
+hint = "hint_guest"
+group = "group_identity"
+optional = true
+when = { anonymous = "true" }
+
+[[fields]]
+key = "invite"
+purpose = "invite_code"
+kind = "secret"
+label = "field_invite"
+role = "join"
+scope = "room"
+
+[[fields]]
+key = "roomName"
+purpose = "room_name"
+live = true
+kind = "text"
+label = "field_room_name"
+hint = "hint_room_name"
+role = "host"
+scope = "room"
+optional = true
+
+[[fields]]
+key = "capacity"
+live = true
+kind = "integer"
+min = 2
+max = 17
+label = "field_capacity"
+default = "8"
+role = "host"
+scope = "room"
+
+[[fields]]
+key = "visibility"
+live = true
+kind = "choice"
+label = "field_visibility"
+default = "private"
+role = "host"
+scope = "room"
+when = { anonymous = "false" }
+[fields.choices]
+private = "visibility_private"
+friends = "visibility_friends"
+public = "visibility_public"
+
+[[fields]]
+key = "roomPassword"
+purpose = "room_password"
+live = true
+kind = "secret"
+label = "field_room_password"
+scope = "room"
+optional = true
+
+[[fields]]
+key = "allowAnonymous"
+kind = "toggle"
+label = "field_allow_guests"
+hint = "hint_allow_guests"
+default = "true"
+role = "host"
+scope = "room"
+live = true
+
+[[fields]]
+key = "route"
+kind = "choice"
+label = "field_route"
+default = "automatic"
+[fields.choices]
+automatic = "route_automatic"
+relay = "route_relay"
+stun = "route_stun"
+turn = "route_turn"
+
+[[fields]]
+key = "stun"
+kind = "text"
+label = "field_stun"
+hint = "hint_stun"
+when = { route = "stun" }
+
+[[fields]]
+key = "turn"
+kind = "text"
+label = "field_turn"
+hint = "hint_turn"
+when = { route = "turn" }
+
+[[fields]]
+key = "user"
+kind = "text"
+label = "field_user"
+when = { route = "turn" }
+
+[[fields]]
+key = "password"
+kind = "secret"
+label = "field_password"
+when = { route = "turn" }
+
+[[fields]]
+key = "relayCluster"
+kind = "relay"
+label = "field_cluster"
+hint = "hint_cluster"
+default = "auto"
+
+[[fields]]
+key = "upload"
+kind = "integer"
+label = "field_upload"
+hint = "hint_limit"
+group = "group_bandwidth"
+min = 0
+max = 1048576
+default = "0"
+
+[[fields]]
+key = "download"
+kind = "integer"
+label = "field_download"
+hint = "hint_limit"
+group = "group_bandwidth"
+min = 0
+max = 1048576
+default = "0"
+
+[[fields]]
+key = "coalesce"
+kind = "toggle"
+label = "field_coalesce"
+hint = "hint_coalesce"
+group = "group_bandwidth"
+default = "true"
+
+[[fields]]
+key = "timeout"
+kind = "integer"
+label = "field_timeout"
+group = "group_bandwidth"
+hint = "hint_timeout"
+min = 20
+max = 120
+default = "20"
+
+[[fields]]
+key = "passwordAttempts"
+kind = "integer"
+label = "field_attempts"
+hint = "hint_attempts"
+group = "group_access"
+scope = "settings"
+role = "host"
+min = 1
+max = 10
+default = "5"
+
+[[fields]]
+key = "passwordWindow"
+kind = "integer"
+label = "field_window"
+hint = "hint_window"
+group = "group_access"
+scope = "settings"
+role = "host"
+min = 10
+max = 600
+default = "60"
+
+[[fields]]
+key = "bindAddress"
+when = { mode = "ports" }
+kind = "text"
+label = "field_bind"
+hint = "hint_bind"
+scope = "settings"
+role = "join"
+group = "group_guest"
+default = "127.0.0.1"
+
+[[fields]]
+key = "autoApprove"
+when = { mode = "ports" }
+kind = "toggle"
+label = "field_approve"
+hint = "hint_approve"
+scope = "settings"
+role = "join"
+group = "group_guest"
+default = "false"
+
+[[fields]]
+key = "rememberApprovals"
+when = { mode = "ports" }
+kind = "toggle"
+label = "field_remember"
+scope = "settings"
+role = "join"
+group = "group_guest"
+default = "true"
+
+[errors]
+steam = "error_steam"
+route = "error_route"
+self = "error_self"
+room = "error_room"
+full = "error_full"
+locked = "error_locked"
+friendsOnly = "error_friends_only"
+lobby = "error_lobby"
+modeMismatch = "error_mode_mismatch"
+adapter = "error_adapter"
+elevation = "error_elevation"
+kicked = "error_kicked"
+banned = "error_banned"
+anonymous = "error_anonymous"
+anonymousDenied = "error_anonymous_denied"
+retry = "error_retry"
+relayUnavailable = "error_relays"

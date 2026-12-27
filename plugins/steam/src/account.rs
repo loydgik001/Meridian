@@ -1,0 +1,162 @@
+use crate::{
+    invite::{is_anonymous, is_user},
+    lobby::player_name,
+    steam::{APP_ID, TICK},
+};
+use multiplayer_sdk::{Event, Member, Request, Result, emit, room::valid_name};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    fmt::Write,
+    net::Ipv4Addr,
+    time::Duration,
+};
+use steamworks::{
+    CallbackResult, Client, QUERY_PORT_SHARED, Server, ServerMode, SteamId,
+    networking_sockets::NetworkingSockets,
+};
+use tokio::time::{interval, timeout};
+
+pub(crate) struct Login {
+    pub id: u64,
+    pub name: String,
+    pub callbacks: Client,
+    server: Option<Server>,
+    avatars: RefCell<HashMap<SteamId, bool>>,
+}
+
+impl Login {
+    pub async fn start(request: &Request) -> Result<Self> {
+        if request.value("anonymous") == Ok("true") {
+            return Self::anonymous(request.value("guestName").unwrap_or("").trim()).await;
+        }
+        let client = Client::init_app(APP_ID).map_err(|_| "steam")?;
+        let id = client.user().steam_id().raw();
+        if !client.user().logged_on() || !is_user(id) {
+            return Err("steam");
+        }
+        Ok(Self {
+            id,
+            name: player_name(client.friends().name(), id),
+            callbacks: client,
+            server: None,
+            avatars: RefCell::default(),
+        })
+    }
+
+    pub(crate) async fn anonymous(name: &str) -> Result<Self> {
+        if !name.is_empty() && !valid_name(name) {
+            return Err("config");
+        }
+        // SteamGameServer_Init reads the app ID from the process environment.
+        // This plugin runs in an isolated Windows process where set_var is thread-safe.
+        unsafe {
+            std::env::set_var("SteamAppId", APP_ID.to_string());
+            std::env::set_var("SteamGameId", APP_ID.to_string());
+        }
+        let (server, callbacks) = Server::init(
+            Ipv4Addr::UNSPECIFIED,
+            0,
+            QUERY_PORT_SHARED,
+            ServerMode::NoAuthentication,
+            concat!(env!("CARGO_PKG_VERSION"), ".0"),
+        )
+        .map_err(|_| "anonymous")?;
+        server.set_product(&APP_ID.to_string());
+        server.set_game_description("Meridian");
+        server.set_dedicated_server(true);
+        server.log_on_anonymous();
+        timeout(Duration::from_secs(30), async {
+            let mut tick = interval(TICK);
+            loop {
+                tick.tick().await;
+                let mut result = None;
+                callbacks.process_callbacks(|event| match event {
+                    CallbackResult::SteamServersConnected(_) => result = Some(Ok(())),
+                    CallbackResult::SteamServerConnectFailure(e) if !e.still_retrying => {
+                        result = Some(Err("anonymous"));
+                    }
+                    _ => (),
+                });
+                if let Some(result) = result {
+                    return result;
+                }
+            }
+        })
+        .await
+        .map_err(|_| "timeout")??;
+        let id = server.steam_id().raw();
+        if !is_anonymous(id) {
+            return Err("anonymous");
+        }
+        Ok(Self {
+            id,
+            name: if name.is_empty() {
+                format!("Guest-{:04}", id % 10_000)
+            } else {
+                name.into()
+            },
+            callbacks,
+            server: Some(server),
+            avatars: RefCell::default(),
+        })
+    }
+
+    // Server::init returns a Client for dispatching callbacks. Friends and
+    // matchmaking interfaces are available only for a signed-in desktop user.
+    pub fn social(&self) -> Option<&Client> {
+        self.server.is_none().then_some(&self.callbacks)
+    }
+
+    pub fn sockets(&self) -> NetworkingSockets {
+        match &self.server {
+            Some(server) => server.networking_sockets(),
+            None => self.callbacks.networking_sockets(),
+        }
+    }
+
+    pub fn connected(&self) -> bool {
+        match &self.server {
+            Some(server) => server.steam_id().raw() == self.id,
+            None => self.callbacks.user().logged_on(),
+        }
+    }
+
+    pub fn track_avatars(&self, members: &[Member]) {
+        let Some(client) = self.social() else { return };
+        let users: HashSet<_> = members
+            .iter()
+            .map(|m| m.id.parse::<u64>().unwrap())
+            .filter(|&id| is_user(id))
+            .map(SteamId::from_raw)
+            .collect();
+        let mut avatars = self.avatars.borrow_mut();
+        avatars.retain(|id, _| users.contains(id));
+        for id in users {
+            avatars.entry(id).or_insert_with(|| {
+                client.friends().request_user_information(id, false);
+                false
+            });
+        }
+    }
+
+    pub fn refresh_avatars(&self) {
+        let Some(client) = self.social() else { return };
+        for (&user, loaded) in self.avatars.borrow_mut().iter_mut() {
+            if *loaded {
+                continue;
+            }
+            if let Some(bytes) = client.friends().get_friend(user).small_avatar() {
+                let mut rgba = String::with_capacity(bytes.len() * 2);
+                for byte in bytes {
+                    write!(rgba, "{byte:02x}").unwrap();
+                }
+                emit(Event::Avatar {
+                    id: user.raw().to_string(),
+                    rgba,
+                });
+                *loaded = true;
+            }
+        }
+    }
+}

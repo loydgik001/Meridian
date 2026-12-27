@@ -1,0 +1,123 @@
+[[fields]]
+key = "mtu"
+kind = "integer"
+label = "field_mtu"
+group = "group_adapter"
+hint = "hint_mtu"
+optional = true
+min = 576
+max = 1500
+
+[[fields]]
+key = "subnet"
+kind = "integer"
+label = "field_subnet"
+group = "group_adapter"
+hint = "hint_subnet"
+role = "host"
+scope = "settings"
+optional = true
+min = 0
+max = 255
+
+[[fields]]
+key = "discovery"
+kind = "toggle"
+label = "field_discovery"
+group = "group_discovery"
+hint = "hint_discovery"
+default = "true"
+
+[[fields]]
+key = "broadcast"
+kind = "toggle"
+label = "field_broadcast"
+group = "group_discovery"
+hint = "hint_broadcast"
+default = "true"
+
+[[fields]]
+key = "multicast"
+kind = "toggle"
+label = "field_multicast"
+group = "group_discovery"
+hint = "hint_multicast"
+default = "true"
+
+[[fields]]
+key = "icmp"
+kind = "toggle"
+label = "field_icmp"
+group = "group_lan_firewall"
+default = "true"
+
+[[fields]]
+key = "firewall"
+kind = "toggle"
+label = "field_firewall"
+group = "group_lan_firewall"
+hint = "hint_firewall"
+default = "true"
+
+[[fields]]
+key = "allowOnly"
+kind = "toggle"
+label = "field_allow_only"
+group = "group_lan_firewall"
+hint = "hint_allow_only"
+when = { firewall = "true" }
+default = "false"
+
+[[fields]]
+key = "blockSharing"
+kind = "toggle"
+label = "field_block_sharing"
+group = "group_lan_firewall"
+hint = "hint_block_sharing"
+when = { allowOnly = "false" }
+default = "true"
+
+[[fields]]
+key = "blockRemote"
+kind = "toggle"
+label = "field_block_remote"
+group = "group_lan_firewall"
+hint = "hint_block_remote"
+when = { allowOnly = "false" }
+default = "true"
+
+[[fields]]
+key = "blockNames"
+kind = "toggle"
+label = "field_block_names"
+group = "group_lan_firewall"
+hint = "hint_block_names"
+when = { allowOnly = "false" }
+default = "true"
+
+[[fields]]
+key = "blockServices"
+kind = "toggle"
+label = "field_block_services"
+group = "group_lan_firewall"
+hint = "hint_block_services"
+when = { allowOnly = "false" }
+default = "true"
+
+[[fields]]
+key = "blockPorts"
+kind = "text"
+label = "field_block_ports"
+group = "group_lan_firewall"
+hint = "hint_block_ports"
+when = { allowOnly = "false" }
+optional = true
+
+[[fields]]
+key = "allowPorts"
+kind = "text"
+label = "field_allow_ports"
+group = "group_lan_firewall"
+hint = "hint_allow_ports"
+when = { firewall = "true" }
+optional = true
