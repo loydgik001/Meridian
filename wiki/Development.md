@@ -59,7 +59,7 @@ fn main() {
 
 ### 准备插件目录
 
-创建 `package/demo/plugin.toml`，在清单中声明聊天能力和昵称字段。`path` 对应构建后复制到同一目录的文件名。
+创建 `package/demo/plugin.toml`，通过 `[account]` 将 `nickname` 绑定到「玩家资料」。创建和加入房间共用保存的昵称。`path` 对应构建后复制到同一目录的文件名。
 
 ```toml
 protocol = 1
@@ -71,6 +71,12 @@ description = "description"
 [entry]
 type = "exe"
 path = "demo.exe"
+
+[account]
+provider = "demo"
+mode = "profile"
+name = "plugin_name"
+field = "nickname"
 
 [room]
 implementation = "plugin"
@@ -108,10 +114,11 @@ cargo build --release
 Copy-Item ./target/release/demo.exe ./package/demo/ -Force
 $cli = '../Meridian/dist/Release/meridian.exe'
 & $cli --data-dir ./test-state --plugins ./package plugins
-& $cli --data-dir ./test-state --plugins ./package host demo nickname=Alex
+& $cli --data-dir ./test-state --plugins ./package player demo nickname=Alex
+& $cli --data-dir ./test-state --plugins ./package host demo
 ```
 
-`--plugins` 指向包含插件子目录的目录。`--data-dir` 将本次调试的设置和历史写入 `test-state`。第一条 CLI 命令应列出 `demo`。第二条显示已连接后输入 `chat hello`，应看到 `<Alex> hello`。输入 `quit` 关闭会话。要分发示例，可将 `package/demo/` 的内容压缩为 `demo-windows-x64.zip`，让 `plugin.toml` 位于压缩包根目录。
+`--plugins` 指向包含插件子目录的目录。`--data-dir` 将本次调试的设置和历史写入 `test-state`。第一条 CLI 命令应列出 `demo`。第二条保存昵称。第三条显示已连接后输入 `chat hello`，应看到 `<Alex> hello`。输入 `quit` 关闭会话。要分发示例，可将 `package/demo/` 的内容压缩为 `demo-windows-x64.zip`，让 `plugin.toml` 位于压缩包根目录。
 
 ## 定位启动和通信问题
 

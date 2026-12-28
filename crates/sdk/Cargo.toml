@@ -14,6 +14,7 @@ required-features = ["lan"]
 [features]
 lan = ["dep:uuid", "dep:wintun", "dep:windows-sys", "tokio/io-util", "tokio/net", "tokio/time"]
 room = ["dep:ring", "tokio/time"]
+overlay = ["room", "forwarding"]
 forwarding = ["tokio/io-util", "tokio/net", "tokio/time"]
 
 [dependencies]

@@ -187,7 +187,7 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "meridian-cli"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "multiplayer_sdk",
  "serde",
@@ -197,7 +197,7 @@ dependencies = [
 
 [[package]]
 name = "meridian-steam"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "multiplayer_sdk",
  "serde",
@@ -220,7 +220,7 @@ dependencies = [
 
 [[package]]
 name = "multiplayer_engine"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "libloading",
  "multiplayer_sdk",
@@ -233,7 +233,7 @@ dependencies = [
 
 [[package]]
 name = "multiplayer_sdk"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "ring",
  "serde",

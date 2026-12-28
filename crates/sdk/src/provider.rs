@@ -58,9 +58,21 @@ impl TryFrom<&str> for AccountAction {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AccountAvatar {
+    /// Hex-encoded 32×32 RGBA, in the same format as a member avatar.
+    Rgba(String),
+    Url(String),
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Identity {
     pub online: bool,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<AccountAvatar>,
 }
 
 /// Queries run on the same local executor as a session so native handles can stay thread-affine.
@@ -73,6 +85,11 @@ pub trait Provider {
     }
     fn relays(&self) -> impl Future<Output = Result<Vec<Relay>>> {
         async { Err("protocol") }
+    }
+    /// Called after the session future is dropped, including on supervisor EOF.
+    /// Transports with an asynchronous close handshake can drain their links here.
+    fn shutdown(&self) -> impl Future<Output = ()> {
+        std::future::ready(())
     }
 }
 impl Provider for () {}
@@ -139,17 +156,18 @@ pub fn dispatch<F: Future<Output = Result<()>>>(
         .map_err(|_| "runtime")?;
     tokio::task::LocalSet::new().block_on(&runtime, async {
         let response = match action {
-            "start" => return session(start).await,
+            "start" => {
+                let result = session(start).await;
+                provider.shutdown().await;
+                return result;
+            }
             "browse" => Event::Rooms {
                 items: provider.browse().await?,
             },
             "relays" => Event::Relays {
                 items: provider.relays().await?,
             },
-            action => {
-                let Identity { online, name } = provider.account(action.parse()?).await?;
-                Event::Account { online, name }
-            }
+            action => Event::Account(provider.account(action.parse()?).await?),
         };
         emit(response);
         Ok(())

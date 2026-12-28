@@ -1,7 +1,9 @@
 use crate::{Failure, Result, clean, engine::Engine, usage};
 use multiplayer_sdk::{
     AccountAction, AccountMode, Backend, Event, Lobby, Role,
-    capabilities::{Capabilities, Forwarding, LanCapabilities, Purpose, RoomCapabilities},
+    capabilities::{
+        Capabilities, Conditional, Forwarding, LanCapabilities, Purpose, RoomCapabilities,
+    },
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -64,8 +66,8 @@ pub struct Manifest {
     pub account: Option<Account>,
     pub fields: Vec<Field>,
     pub capabilities: Capabilities,
-    pub room: RoomCapabilities,
-    pub forwarding: Forwarding,
+    pub room: Conditional<RoomCapabilities>,
+    pub forwarding: Conditional<Forwarding>,
     pub lan: Option<LanCapabilities>,
     pub errors: BTreeMap<String, Label>,
 }
@@ -106,6 +108,12 @@ pub fn show_fields(fields: &[Field], values: &Values) {
             clean(values.get(&field.key).unwrap_or(&field.default))
         };
         let mut notes = vec![field.kind.clone()];
+        if field.purpose == Some(Purpose::RoomProtocol) {
+            notes.push("房间协议".into());
+        }
+        if field.kind == "image" {
+            notes.push("PNG 文件绝对路径".into());
+        }
         if let Some(role) = field.role {
             notes.push(if role == Role::Host { "host" } else { "join" }.into());
         }
@@ -177,7 +185,7 @@ impl Plugin {
         {
             if action != AccountAction::Account {
                 return Err(usage(format!(
-                    "请用 save {} {key}=昵称 设置名称。",
+                    "请用 player {} {key}=昵称 设置名称。",
                     self.manifest.id
                 )));
             }
@@ -199,13 +207,17 @@ impl Plugin {
             return Err(usage("请在平台客户端中退出账号。"));
         }
         let result = engine.query(command, Some(self), None)?;
-        let Event::Account { online, name } = serde_json::from_value(result)? else {
+        let Event::Account(identity) = serde_json::from_value(result)? else {
             return Err(Failure::Protocol);
         };
         println!(
             "{}  {}",
-            if online { "已登录" } else { "未登录" },
-            clean(&name)
+            if identity.online {
+                "已登录"
+            } else {
+                "未登录"
+            },
+            clean(&identity.name)
         );
         Ok(())
     }

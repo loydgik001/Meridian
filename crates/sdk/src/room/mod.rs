@@ -3,22 +3,59 @@
 //! application receives a game-only Link. The SDK owns membership and chat.
 mod guest;
 mod host;
+mod roster;
+pub use roster::Roster;
+#[cfg(feature = "overlay")]
+mod link;
+#[cfg(feature = "overlay")]
+pub mod overlay;
+#[cfg(all(feature = "forwarding", feature = "lan"))]
+mod run;
 mod settings;
 #[cfg(test)]
 mod tests;
 
 pub use guest::join;
 pub use host::host;
+#[cfg(feature = "overlay")]
+pub use link::LinkConnection;
+#[cfg(all(feature = "forwarding", feature = "lan"))]
+pub use run::run;
 pub use settings::{RoomSettings, Visibility, valid_limit, valid_name};
 
+use crate::latency::Probe;
 use crate::{Invitations, Link, Member, Packet, Result};
-use std::{cell::Cell, rc::Rc, time::Duration};
-use tokio::sync::mpsc;
+use std::time::Duration;
+use tokio::sync::{mpsc, watch};
 
 pub const MAX_PEERS: usize = 16;
 const HANDSHAKE: Duration = Duration::from_secs(12);
 // Game protocols using this room reserve the first byte 0xff for reliable controls.
 const CONTROL: u8 = 0xff;
+// Control characters cannot begin valid chat text or a JSON event.
+const PROBE: u8 = 0;
+const AVATAR: u8 = 1;
+
+impl Probe {
+    fn packet(&self) -> Packet {
+        let mut data = vec![CONTROL, PROBE];
+        serde_json::to_writer(&mut data, self).unwrap();
+        Packet::Reliable(data)
+    }
+
+    fn parse(payload: &[u8]) -> Result<Self> {
+        let probe: Self = serde_json::from_slice(payload).map_err(|_| "protocol")?;
+        if probe
+            .peer
+            .parse::<u64>()
+            .is_ok_and(|id| id.to_string() == probe.peer)
+        {
+            Ok(probe)
+        } else {
+            Err("protocol")
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PeerKind {
@@ -48,8 +85,20 @@ pub trait Platform: 'static {
     fn version(&self) -> Option<&str> {
         None
     }
+    /// Mixed-version transports can exclude peers that predate probe controls.
+    fn supports_probe(&self, _version: Option<&str>) -> bool {
+        true
+    }
     fn track_avatars(&self, _members: &[Member]) {}
     fn refresh_avatars(&self) {}
+    /// Opt in for player-supplied portraits. Account platforms can resolve
+    /// their own images through track_avatars instead.
+    fn shares_avatars(&self) -> bool {
+        false
+    }
+    fn local_avatar(&self) -> Option<&str> {
+        None
+    }
     fn invitations(&self) -> Option<&dyn Invitations> {
         None
     }
@@ -128,13 +177,13 @@ type Control = dyn FnMut(&[u8]) -> Result<()>;
 pub struct Input {
     data: mpsc::Sender<Vec<u8>>,
     control: Box<Control>,
-    listed_peer: Rc<Cell<Option<u64>>>,
+    listed_peer: watch::Sender<Option<u64>>,
 }
 
 impl Input {
     /// The authenticated peer becomes eligible for local link events once listed.
     pub fn member_id(&self) -> Option<u64> {
-        self.listed_peer.get()
+        *self.listed_peer.borrow()
     }
 
     pub fn is_closed(&self) -> bool {
@@ -167,7 +216,7 @@ fn channel(
     let input = Input {
         data,
         control: Box::new(control),
-        listed_peer: Rc::default(),
+        listed_peer: watch::Sender::new(None),
     };
     (link, input, output)
 }
@@ -191,6 +240,6 @@ fn challenge(host: u64, guest: u64, code: &str, nonce: &[u8]) -> Vec<u8> {
     .concat()
 }
 
-fn valid_chat(text: &str) -> bool {
+pub fn valid_chat(text: &str) -> bool {
     !text.trim().is_empty() && text.len() <= 1024 && !text.chars().any(char::is_control)
 }

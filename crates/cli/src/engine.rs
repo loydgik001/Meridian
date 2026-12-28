@@ -55,7 +55,7 @@ impl Engine {
             cmd.arg(&plugin.path);
         }
         cmd.arg(&self.data);
-        if action == "catalog" {
+        if matches!(action, "catalog" | "preferences") {
             cmd.args(&self.plugins);
         }
         let mut process = Process(cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?);
@@ -108,6 +108,10 @@ pub fn engine_error(plugin: Option<&Plugin>, code: &str) -> String {
         .unwrap_or(match code {
             "config" => "请核对设置和必填字段。",
             "ports" | "lanPorts" | "duplicate" | "address" => "请核对端口、地址与重复的映射。",
+            "portsRequired" => "当前模式要求至少共享一个端口。",
+            "portsLimit" => "共享端口数量超过当前模式的上限。",
+            "portsFixed" => "当前模式下只能在创建房间时选择共享端口。",
+            "primaryConflict" => "此服务或映射端口已用作主端口。请选择其他端口。",
             "invite" => "请检查邀请码。",
             "timeout" => "等待连接超时。",
             "disconnected" => "连接已断开。",

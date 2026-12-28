@@ -2,21 +2,35 @@ use crate::{
     Failure, Result,
     catalog::{Manifest, Plan, Plugin, Profile, Values, assignment},
     clean,
-    engine::Engine,
+    engine::{Engine, engine_error},
     session, usage,
 };
-use multiplayer_sdk::{Backend, Endpoint, PROTOCOL, Role, Transport, capabilities::Purpose};
+use multiplayer_sdk::{
+    Backend, Endpoint, PROTOCOL, Role, Transport,
+    capabilities::{Forwarding, PortSelection, Purpose, RoomCapabilities},
+};
+use serde::Deserialize;
 use serde_json::json;
 use std::{
     io::{self, IsTerminal, Write},
     num::NonZeroU16,
 };
 
+const INVALID_MODE: &str = "网络模式与插件或所选房间不匹配，请检查 --mode lan|ports。";
+
+#[derive(Deserialize)]
+struct Resolved {
+    room: RoomCapabilities,
+    forwarding: Forwarding,
+    lan: bool,
+    options: Values,
+}
+
 pub fn port(value: &str) -> Result<NonZeroU16> {
     value.parse().map_err(|_| usage("端口范围为 1–65535。"))
 }
 
-pub fn endpoint(spec: &str) -> Result<Endpoint> {
+pub fn endpoint(forwarding: &Forwarding, spec: &str) -> Result<Endpoint> {
     let (protocol, number) = spec
         .split_once(':')
         .ok_or_else(|| usage("请使用 tcp:7777 或 udp:7777 格式。"))?;
@@ -25,23 +39,24 @@ pub fn endpoint(spec: &str) -> Result<Endpoint> {
         "udp" => Transport::Udp,
         _ => return Err(usage("端口协议为 tcp 或 udp。")),
     };
+    if !forwarding.supports(protocol) {
+        return Err(usage("当前模式不支持该端口协议。"));
+    }
     Ok(Endpoint {
         protocol,
         port: port(number)?,
     })
 }
 
-pub fn plan<'a>(manifest: &Manifest, specs: impl IntoIterator<Item = &'a str>) -> Result<Plan> {
+fn plan<'a>(plugin: &Plugin, specs: impl IntoIterator<Item = &'a str>) -> Result<Plan> {
+    let forwarding = &plugin.manifest.forwarding;
     let mut plan = Plan::default();
     for spec in specs {
         let (spec, exposed) = match spec.rsplit_once(':') {
             Some((spec, n)) if spec.contains(':') => (spec, Some(port(n)?)),
             _ => (spec, None),
         };
-        let local = endpoint(spec)?;
-        if !manifest.forwarding.supports(local.protocol) {
-            return Err(usage("此插件不支持该端口协议。"));
-        }
+        let local = endpoint(forwarding, spec)?;
         plan.manual.push(Backend {
             protocol: local.protocol,
             address: "127.0.0.1".into(),
@@ -49,8 +64,19 @@ pub fn plan<'a>(manifest: &Manifest, specs: impl IntoIterator<Item = &'a str>) -
             exposed: exposed.unwrap_or(local.port),
         });
     }
+    forwarding
+        .check_count(plan.manual.len())
+        .map_err(|code| usage(engine_error(Some(plugin), code)))?;
     Backend::validate(&plan.manual).map_err(|_| usage("请检查端口数量和重复映射。"))?;
     Ok(plan)
+}
+
+pub fn change_plan(plugin: &Plugin, specs: &str) -> Result<Plan> {
+    if plugin.manifest.forwarding.port_selection == PortSelection::Fixed {
+        return Err(usage(engine_error(Some(plugin), "portsFixed")));
+    }
+    let specs = if specs == "none" { "" } else { specs };
+    plan(plugin, specs.split_whitespace())
 }
 
 #[cfg(windows)]
@@ -119,8 +145,7 @@ impl Manifest {
         config: &mut Values,
         requested: Option<&str>,
         lobby: Option<&str>,
-    ) -> Result<bool> {
-        let invalid = || usage("网络模式与插件或所选房间不匹配，请检查 --mode lan|ports。");
+    ) -> Result<()> {
         if let Some((key, lan)) = self.lan.as_ref().and_then(|l| l.when.first_key_value()) {
             let field = self
                 .fields
@@ -129,7 +154,7 @@ impl Manifest {
                 .ok_or(Failure::Protocol)?;
             if let Some(mode) = lobby {
                 if !field.choices.contains_key(mode) {
-                    return Err(invalid());
+                    return Err(usage(INVALID_MODE));
                 }
                 config.insert(key.clone(), mode.into());
             } else if let Some(mode) = requested {
@@ -141,18 +166,36 @@ impl Manifest {
                 config.insert(key.clone(), choice.clone());
             }
         }
-        let lan = self.lan.as_ref().is_some_and(|l| {
-            l.when
-                .iter()
-                .all(|(key, value)| config.get(key) == Some(value))
-        });
-        let ports = !lan && self.forwarding.enabled();
+        Ok(())
+    }
+
+    fn apply_mode(
+        &mut self,
+        resolved: Resolved,
+        config: &mut Values,
+        requested: Option<&str>,
+    ) -> Result<bool> {
+        let ports = !resolved.lan && resolved.forwarding.enabled();
         match requested {
-            None => Ok(ports),
-            Some("lan") if lan => Ok(false),
-            Some("ports") if ports => Ok(true),
-            _ => Err(invalid()),
+            None => (),
+            Some("lan") if resolved.lan => (),
+            Some("ports") if ports => (),
+            _ => return Err(usage(INVALID_MODE)),
         }
+        self.room.base = resolved.room;
+        self.forwarding.base = resolved.forwarding;
+        let mut fixed_options = Values::new();
+        for field in &mut self.fields {
+            if field.live {
+                field.live = field.when.iter().all(|(key, expected)| {
+                    fixed_options.get(key).is_none_or(|value| value == expected)
+                });
+            } else if let Some(value) = resolved.options.get(&field.key) {
+                fixed_options.insert(field.key.clone(), value.clone());
+            }
+        }
+        config.extend(resolved.options);
+        Ok(ports)
     }
 
     fn fill(&self, config: &mut Values, role: Role, password: bool) -> Result<()> {
@@ -160,6 +203,7 @@ impl Manifest {
         let mut prompted = false;
         for field in &self.fields {
             if field.role.is_some_and(|r| r != role)
+                || field.purpose == Some(Purpose::RoomPassword) && !self.room.password
                 || !field.when.iter().all(|(k, v)| active.get(k) == Some(v))
             {
                 continue;
@@ -181,7 +225,7 @@ impl Manifest {
 
 pub fn run(
     engine: &Engine,
-    plugin: &Plugin,
+    plugin: &mut Plugin,
     mut profile: Profile,
     action: &str,
     args: &[String],
@@ -219,6 +263,10 @@ pub fn run(
             }
         }
     }
+    let invite = manifest
+        .fields
+        .iter()
+        .find(|f| f.purpose == Some(Purpose::InviteCode));
     let mut lobby_mode = None;
     if let Some(id) = lobby_id {
         let room = plugin
@@ -226,11 +274,7 @@ pub fn run(
             .into_iter()
             .find(|room| room.id == id)
             .ok_or_else(|| usage("找不到这个房间，请再次运行 browse。"))?;
-        let invite = manifest
-            .fields
-            .iter()
-            .find(|f| f.purpose == Some(Purpose::InviteCode))
-            .ok_or(Failure::Protocol)?;
+        let invite = invite.ok_or(Failure::Protocol)?;
         config.insert(invite.key.clone(), room.code);
         password |= room.locked;
         lobby_mode = room.mode;
@@ -240,15 +284,45 @@ pub fn run(
             return Err(usage("--port 仅适用于端口模式。"));
         }
         mode.get_or_insert("ports");
-        profile.plan = plan(manifest, specs)?;
     }
-    let ports = manifest.select_mode(&mut config, mode, lobby_mode.as_deref())?;
+    manifest.select_mode(&mut config, mode, lobby_mode.as_deref())?;
+    if action == "join"
+        && let Some(invite) = invite
+        && !invite.optional
+        && config[&invite.key].is_empty()
+        && invite
+            .when
+            .iter()
+            .all(|(key, value)| config.get(key) == Some(value))
+    {
+        config.insert(invite.key.clone(), prompt(&invite.label.zh, true)?);
+    }
+    let resolved = engine.query(
+        "resolve",
+        Some(plugin),
+        Some(&json!({"config": config, "role": role})),
+    )?;
+    let ports = plugin
+        .manifest
+        .apply_mode(serde_json::from_value(resolved)?, &mut config, mode)?;
+    if !specs.is_empty() {
+        profile.plan = plan(plugin, specs)?;
+    }
+    let manifest = &plugin.manifest;
     if action != "save" {
+        if let Some(field) = manifest
+            .fields
+            .iter()
+            .find(|f| f.purpose == Some(Purpose::RoomProtocol))
+            && let Some(protocol) = field.choices.get(&config[&field.key])
+        {
+            println!("房间协议  {}", clean(&protocol.zh));
+        }
         manifest.fill(&mut config, role, password)?;
     }
     let mut body =
         json!({ "protocol": PROTOCOL, "plugin": manifest.id, "role": role, "config": config });
-    if ports {
+    if ports && role == Role::Host {
         body["plan"] = json!(profile.plan);
     }
     if action == "save" {
@@ -257,49 +331,92 @@ pub fn run(
         return Ok(());
     }
     let process = engine.launch("start", Some(plugin), Some(&body))?;
-    session::run(process, plugin, role, ports)
+    session::run(process, plugin, role)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn manifest() -> Manifest {
-        serde_json::from_value(json!({
+    fn plugin() -> Plugin {
+        let manifest = serde_json::from_value(json!({
             "id":"example", "name":{"zh":"插件"}, "description":{"zh":"示例"},
-            "capabilities":{}, "room":{}, "errors":{}, "forwarding":{"tcp":true},
+            "capabilities":{}, "room":{}, "errors":{},
+            "forwarding":{"tcp":true, "overrides":[{"when":{"network":"direct"}, "tcp":false, "udp":true}]},
             "lan":{"implementation":"core", "when":{"network":"adapter"}},
             "fields":[
                 {"key":"network", "kind":"choice", "label":{"zh":"模式"}, "default":"direct",
                  "choices":{"adapter":{"zh":"网卡"},"direct":{"zh":"端口"}}, "when":{}, "live":false, "optional":false},
+                {"key":"name", "kind":"text", "label":{"zh":"房间名"}, "default":"",
+                 "choices":{}, "when":{"network":"adapter"}, "live":true, "optional":true},
                 {"key":"ticket", "kind":"secret", "label":{"zh":"邀请码"}, "default":"", "purpose":"invite_code",
                  "role":"join", "choices":{}, "when":{}, "live":false, "optional":false}
             ]
-        })).unwrap()
+        })).unwrap();
+        Plugin {
+            path: "plugin.toml".into(),
+            manifest,
+        }
     }
 
     #[test]
     fn custom_mode_values_follow_the_lobby_and_secrets_stay_out_of_arguments() {
-        let m = manifest();
+        let mut m = plugin().manifest;
         let mut config = Values::new();
-        assert!(m.select_mode(&mut config, Some("ports"), None).unwrap());
+        m.select_mode(&mut config, Some("ports"), None).unwrap();
         assert_eq!(config["network"], "direct");
-        assert!(!m.select_mode(&mut config, None, Some("adapter")).unwrap());
+        m.select_mode(&mut config, None, Some("adapter")).unwrap();
         assert_eq!(config["network"], "adapter");
-        assert!(
-            m.select_mode(&mut config, Some("lan"), Some("direct"))
-                .is_err()
-        );
+        let resolved = Resolved {
+            lan: true,
+            room: RoomCapabilities::default(),
+            forwarding: Forwarding::default(),
+            options: Values::new(),
+        };
+        assert!(m.apply_mode(resolved, &mut config, Some("ports")).is_err());
         assert!(assignment(&m.fields, "ticket=secret").is_err());
     }
 
     #[test]
     fn host_maps_local_to_shared_ports_and_rejects_conflicts() {
-        let m = manifest();
-        let result = plan(&m, ["tcp:7777:8888"]).unwrap();
+        let plugin = plugin();
+        let result = plan(&plugin, ["tcp:7777:8888"]).unwrap();
         assert_eq!(result.manual[0].port.get(), 7777);
         assert_eq!(result.manual[0].exposed.get(), 8888);
-        assert!(plan(&m, ["tcp:7777:8888", "tcp:8888"]).is_err());
-        assert!(plan(&m, ["udp:7777"]).is_err());
+        assert!(plan(&plugin, ["tcp:7777:8888", "tcp:8888"]).is_err());
+        assert!(plan(&plugin, ["udp:7777"]).is_err());
+    }
+
+    #[test]
+    fn resolved_protocol_and_port_policy_apply_to_host_and_live_changes() {
+        let mut plugin = plugin();
+        let mut config = Values::from([("network".into(), "adapter".into())]);
+        let resolved = serde_json::from_value(json!({
+            "lan": false, "room": {"members": true, "latency": true},
+            "forwarding": {"udp": true, "max_ports": 1, "port_selection": "fixed"},
+            "options": {"network":"direct"}
+        }))
+        .unwrap();
+        assert!(
+            plugin
+                .manifest
+                .apply_mode(resolved, &mut config, Some("ports"))
+                .unwrap()
+        );
+        assert_eq!(config["network"], "direct");
+        let (name, _) = assignment(&plugin.manifest.fields, "name=Coop").unwrap();
+        assert!(!name.live);
+        assert!(plugin.manifest.room.latency);
+        assert!(plan(&plugin, ["udp:7777"]).is_ok());
+        assert!(plan(&plugin, ["tcp:7777"]).is_err());
+        assert!(plan(&plugin, ["udp:7777", "udp:8888"]).is_err());
+        assert!(change_plan(&plugin, "udp:8888").is_err());
+        assert!(change_plan(&plugin, "none").is_err());
+
+        plugin.manifest.forwarding.base.port_selection = PortSelection::Required;
+        assert!(change_plan(&plugin, "udp:8888").is_ok());
+        assert!(change_plan(&plugin, "none").is_err());
+        plugin.manifest.forwarding.base.port_selection = PortSelection::Deferred;
+        assert!(change_plan(&plugin, "none").unwrap().manual.is_empty());
     }
 }

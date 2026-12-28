@@ -1,0 +1,350 @@
+use super::{Player, request};
+use crate::{
+    Link, LinkRoute, Packet, Result, Role, Room,
+    room::{
+        self,
+        overlay::{self, sockets},
+    },
+};
+use std::net::{Ipv4Addr, SocketAddr};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream, UdpSocket},
+    sync::{mpsc, oneshot, watch},
+    task::{JoinHandle, LocalSet, spawn_local},
+    time::{Duration, timeout},
+};
+
+const KEY: [u8; 16] = [42; 16];
+const LOCAL: Ipv4Addr = Ipv4Addr::LOCALHOST;
+
+// Exchange fixture IDs on the TCP stream before handing it to the SDK handshake.
+async fn identify_guest(
+    socket: &mut TcpStream,
+) -> Result<(u64, watch::Receiver<Option<LinkRoute>>)> {
+    let id = socket.read_u64().await.map_err(|_| "transport")?;
+    socket.write_u64(1).await.map_err(|_| "transport")?;
+    Ok((id, watch::channel(None).1))
+}
+
+async fn identify_host(
+    socket: &mut TcpStream,
+    me: u64,
+) -> Result<(u64, watch::Receiver<Option<LinkRoute>>)> {
+    socket.write_u64(me).await.map_err(|_| "transport")?;
+    let host = socket.read_u64().await.map_err(|_| "transport")?;
+    Ok((host, watch::channel(None).1))
+}
+
+async fn lan_host(
+    tcp: TcpListener,
+    udp: UdpSocket,
+) -> (mpsc::Receiver<Link>, JoinHandle<Result<()>>) {
+    let (connections, pending) = mpsc::channel(4);
+    let mut config = request(Role::Host, "123");
+    config.lan = true;
+    let (Room::Host { incoming, .. }, activate) = room::host(
+        Player(1),
+        "game".into(),
+        pending,
+        &config,
+        mpsc::channel(1).1,
+    )
+    .await
+    .unwrap() else {
+        panic!()
+    };
+    activate.send(()).unwrap();
+    (
+        incoming,
+        spawn_local(overlay::host(
+            tcp,
+            udp,
+            KEY,
+            true,
+            connections,
+            identify_guest,
+        )),
+    )
+}
+
+fn lan_guest(
+    address: SocketAddr,
+    id: u64,
+    password: &'static str,
+) -> (oneshot::Receiver<Link>, JoinHandle<Result<()>>) {
+    let (tx, rx) = oneshot::channel();
+    let task = spawn_local(overlay::join(
+        address,
+        KEY,
+        true,
+        async move |socket| identify_host(socket, id).await,
+        async move |host, connection| {
+            let mut config = request(Role::Join, password);
+            config.lan = true;
+            let (Room::Guest(link), activate) = room::join(
+                Player(id),
+                host,
+                "game".into(),
+                connection,
+                &config,
+                mpsc::channel(1).1,
+            )
+            .await?
+            else {
+                panic!()
+            };
+            activate.send(()).unwrap();
+            let transport = link.tx.clone();
+            assert!(tx.send(link).is_ok());
+            transport.closed().await;
+            Err("disconnected")
+        },
+    ));
+    (rx, task)
+}
+
+async fn run(test: impl Future<Output = ()>) {
+    LocalSet::new()
+        .run_until(timeout(Duration::from_secs(8), test))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn guest_receives_password_rejection_before_stream_closes() {
+    run(async {
+        let (tcp, udp, address) = sockets().await.unwrap();
+        let (mut links, server) = lan_host(tcp, udp).await;
+        for (key, lan) in [([0; 16], true), (KEY, false)] {
+            let result = overlay::join(
+                address,
+                key,
+                lan,
+                async |_| panic!("unexpected identification"),
+                async |_, _| panic!("unexpected admission"),
+            )
+            .await;
+            assert_eq!(result, Err("unreachable"));
+        }
+        let (_, wrong) = lan_guest(address, 2, "wrong");
+        assert_eq!(wrong.await.unwrap(), Err("locked"));
+        let (_, retry) = lan_guest(address, 2, "123");
+        assert_eq!(retry.await.unwrap(), Err("retry"));
+        assert!(links.try_recv().is_err());
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn lan_retries_udp_registration_and_carries_large_packets_on_the_stream() {
+    run(async {
+        // Relay only the UDP handshake. Anything larger than the overlay MTU must arrive via TCP.
+        let (tcp, bridge, address) = sockets().await.unwrap();
+        let udp = UdpSocket::bind((LOCAL, 0)).await.unwrap();
+        let remote = udp.local_addr().unwrap();
+        let (mut links, server) = lan_host(tcp, udp).await;
+        let (mut joined, client) = lan_guest(address, 2, "123");
+        let mut token = [0; 16];
+        let (n, peer) = bridge.recv_from(&mut token).await.unwrap();
+        assert_eq!(n, token.len());
+        token[0] ^= 1;
+        bridge.send_to(&token, peer).await.unwrap();
+        assert_eq!(bridge.recv_from(&mut token).await.unwrap(), (16, peer));
+        assert!(matches!(
+            joined.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        loop {
+            bridge.send_to(&token, remote).await.unwrap();
+            let (n, from) = bridge.recv_from(&mut token).await.unwrap();
+            assert_eq!(n, token.len());
+            if from == remote {
+                break;
+            }
+        }
+        // A game datagram received before the reliable room handshake is discarded.
+        let early = [token.as_slice(), &[0x45; 64]].concat();
+        bridge.send_to(&early, remote).await.unwrap();
+        bridge.send_to(&token, peer).await.unwrap();
+
+        let guest = joined.await.unwrap();
+        let mut host = links.recv().await.unwrap();
+        // The authenticated UDP path only carries game data, including after admission.
+        for bytes in [[0xfe, 2], [0xff, 1], [0x45, 3]] {
+            let packet = [token.as_slice(), &bytes].concat();
+            bridge.send_to(&packet, remote).await.unwrap();
+        }
+        assert_eq!(host.rx.recv().await.unwrap(), [0x45, 3]);
+        let full_mtu = vec![0x45; 1500];
+        guest
+            .tx
+            .send(Packet::Datagram(full_mtu.clone()))
+            .await
+            .unwrap();
+        assert_eq!(host.rx.recv().await.unwrap(), full_mtu);
+        drop(host);
+        assert_eq!(client.await.unwrap(), Err("disconnected"));
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn lan_links_receive_host_broadcasts_before_sending_and_disconnect_independently() {
+    run(async {
+        let (tcp, udp, address) = sockets().await.unwrap();
+        let (mut links, server) = lan_host(tcp, udp).await;
+        let (first, first_task) = lan_guest(address, 2, "123");
+        let mut first = first.await.unwrap();
+        let mut host_first = links.recv().await.unwrap();
+        let (second, second_task) = lan_guest(address, 3, "123");
+        let mut second = second.await.unwrap();
+        let mut host_second = links.recv().await.unwrap();
+
+        for (id, host, guest) in [(2, &host_first, &mut first), (3, &host_second, &mut second)] {
+            let mut broadcast = vec![0x45; 1200];
+            broadcast[16..20].fill(255);
+            broadcast[28] = id;
+            host.tx
+                .send(Packet::Datagram(broadcast.clone()))
+                .await
+                .unwrap();
+            assert_eq!(guest.rx.recv().await.unwrap(), broadcast);
+        }
+        first_task.abort();
+        assert!(first_task.await.unwrap_err().is_cancelled());
+        assert!(host_first.rx.recv().await.is_none());
+        let reply = vec![0x45; 1200];
+        second
+            .tx
+            .send(Packet::Datagram(reply.clone()))
+            .await
+            .unwrap();
+        assert_eq!(host_second.rx.recv().await.unwrap(), reply);
+        drop(host_second);
+        assert_eq!(second_task.await.unwrap(), Err("disconnected"));
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+    })
+    .await;
+}
+
+#[cfg(all(feature = "forwarding", feature = "lan"))]
+#[tokio::test]
+async fn room_remaps_conflicting_tcp_and_udp_then_revokes_both() {
+    use crate::{
+        Backend, Command, Transport,
+        capabilities::{Forwarding, Implementation},
+    };
+    run(async {
+        let (game, datagrams, target) = sockets().await.unwrap();
+        let (channel, packets, address) = sockets().await.unwrap();
+        let mapped = sockets().await.unwrap().2;
+        let ports = [Transport::Tcp, Transport::Udp].map(|protocol| Backend {
+            protocol,
+            address: target.ip().to_string(),
+            port: target.port().try_into().unwrap(),
+            exposed: target.port().try_into().unwrap(),
+        });
+        let (selection, commands) = mpsc::channel(1);
+        let (connections, incoming) = mpsc::channel(1);
+        let mut host = request(Role::Host, "123");
+        host.ports = ports.to_vec();
+        let server = spawn_local(async move {
+            let config = &host;
+            let serve = room::run(config, commands, "127.0.0.1", async move |commands| {
+                room::host(Player(1), "game".into(), incoming, config, commands).await
+            });
+            tokio::select! {
+                result = overlay::host(channel, packets, KEY, false, connections, identify_guest) => result,
+                result = serve => result,
+            }
+        });
+        let mut guest = request(Role::Join, "123");
+        guest.forwarding = Some(Forwarding {
+            implementation: Implementation::Core,
+            tcp: true,
+            udp: true,
+            approval: true,
+            remapping: true,
+            ..Default::default()
+        });
+        guest.config.insert("autoApprove".into(), "true".into());
+        let (tx, commands) = mpsc::channel(8);
+        let client = spawn_local(overlay::join(address, KEY, false,
+            async |socket| identify_host(socket, 2).await,
+            async move |host, connection| {
+                let config = &guest;
+                room::run(config, commands, "", async move |commands| {
+                    room::join(Player(2), host, "game".into(), connection, config, commands).await
+                }).await
+            }
+        ));
+
+        // The game already owns both offered ports. Retry on a different port in the same room.
+        for backend in ports {
+            tx.send(Command::Bind {
+                endpoint: backend.endpoint(),
+                local: Some(mapped.port().try_into().unwrap()),
+            })
+            .await
+            .unwrap();
+        }
+        let mut player = loop {
+            if let Ok(conn) = TcpStream::connect(mapped).await {
+                break conn;
+            }
+            tokio::task::yield_now().await;
+        };
+        let (mut backend, _) = game.accept().await.unwrap();
+        player.write_all(b"join").await.unwrap();
+        player.shutdown().await.unwrap();
+        let mut data = Vec::new();
+        backend.read_to_end(&mut data).await.unwrap();
+        assert_eq!(data, b"join");
+        backend.write_all(b"ready").await.unwrap();
+        backend.shutdown().await.unwrap();
+        data.clear();
+        player.read_to_end(&mut data).await.unwrap();
+        assert_eq!(data, b"ready");
+
+        let first = UdpSocket::bind((LOCAL, 0)).await.unwrap();
+        let second = UdpSocket::bind((LOCAL, 0)).await.unwrap();
+        // The first request plus forwarding headers cannot fit in a single UDP packet.
+        // The host must still deliver a small reply before learning a UDP return address.
+        let request = vec![0x5a; 65507];
+        first.send_to(&request, mapped).await.unwrap();
+        let mut received = vec![0; request.len()];
+        let (size, sender) = datagrams.recv_from(&mut received).await.unwrap();
+        assert_eq!(&received[..size], request);
+        datagrams.send_to(b"ok", sender).await.unwrap();
+        let (size, _) = first.recv_from(&mut received).await.unwrap();
+        assert_eq!(&received[..size], b"ok");
+
+        for user in [&first, &second] {
+            let message = user.local_addr().unwrap().port().to_be_bytes();
+            user.send_to(&message, mapped).await.unwrap();
+            let mut packet = [0; 2];
+            let (_, sender) = datagrams.recv_from(&mut packet).await.unwrap();
+            assert_eq!(packet, message);
+            datagrams.send_to(&packet, sender).await.unwrap();
+            user.recv_from(&mut packet).await.unwrap();
+            assert_eq!(packet, message);
+        }
+        selection
+            .send(Command::Ports { ports: vec![] })
+            .await
+            .unwrap();
+        while TcpListener::bind(mapped).await.is_err() || UdpSocket::bind(mapped).await.is_err() {
+            tokio::task::yield_now().await;
+        }
+        assert!(!server.is_finished() && !client.is_finished());
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+        assert_eq!(client.await.unwrap(), Err("disconnected"));
+    }).await;
+}

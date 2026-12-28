@@ -62,7 +62,14 @@ impl Guest {
     async fn update(&mut self, bytes: &[u8], out: &Out) -> Result<()> {
         let mut endpoints: Vec<Endpoint> = serde_json::from_slice(bytes).map_err(|_| "protocol")?;
         let mut added: HashSet<_> = endpoints.iter().copied().collect();
-        if endpoints.len() > 128
+        if self.capabilities.check_count(endpoints.len()).is_err()
+            || (self.capabilities.port_selection == crate::capabilities::PortSelection::Fixed
+                && !self.offers.is_empty()
+                && (self.offers.len() != endpoints.len()
+                    || self
+                        .offers
+                        .iter()
+                        .any(|offer| !added.contains(&offer.endpoint))))
             || added.len() != endpoints.len()
             || endpoints
                 .iter()
@@ -170,16 +177,20 @@ impl Guest {
         on_ready: impl FnOnce(),
         controls: Option<mpsc::Sender<Command>>,
     ) -> Result<()> {
-        until_closed(link.tx.clone(), self.listen(link, on_ready, controls)).await
+        until_closed(link.tx.clone(), self.listen(link, Some(on_ready), controls)).await
+    }
+
+    /// Attach to an established room without announcing a second ready event.
+    pub async fn attach(self, link: Link) -> Result<()> {
+        until_closed(link.tx.clone(), self.listen(link, None::<fn()>, None)).await
     }
 
     async fn listen(
         mut self,
         mut link: Link,
-        on_ready: impl FnOnce(),
+        mut activate: Option<impl FnOnce()>,
         controls: Option<mpsc::Sender<Command>>,
     ) -> Result<()> {
-        let mut activate = Some(on_ready);
         loop {
             tokio::select! {
                 data = link.rx.recv() => {

@@ -1,6 +1,6 @@
 protocol = 1
 id = "steam"
-version = "0.1.1"
+version = "0.2.0"
 name = "plugin_name"
 description = "plugin_description"
 icon = "icon.png"
@@ -15,6 +15,7 @@ relay_selection = true
 implementation = "core"
 chat = true
 members = true
+latency = true
 password = true
 moderation = true
 
@@ -39,6 +40,7 @@ provider = "steam"
 mode = "client"
 name = "account_name"
 anonymous = "anonymous"
+field = "guestName"
 
 [[fields]]
 key = "mode"

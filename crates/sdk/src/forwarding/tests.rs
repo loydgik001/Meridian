@@ -18,6 +18,7 @@ pub(super) fn request(options: &[(&str, &str)]) -> Request {
             udp: true,
             approval: true,
             remapping: true,
+            ..Default::default()
         }),
         lan: false,
         purposes: HashMap::new(),
@@ -36,14 +37,8 @@ async fn bridge(mut rx: mpsc::Receiver<Packet>, tx: mpsc::Sender<Vec<u8>>) {
 #[tokio::test]
 async fn remaps_tcp_and_udp_then_withdraws_both_sockets() {
     timeout(Duration::from_secs(4), async {
-        let game = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let game_addr = game.local_addr().unwrap();
-        let datagrams = UdpSocket::bind(game_addr).await.unwrap();
-        let public = TcpListener::bind("127.0.0.1:0")
-            .await
-            .unwrap()
-            .local_addr()
-            .unwrap();
+        let (game, datagrams, game_addr) = loopback_sockets().await.unwrap();
+        let public = loopback_sockets().await.unwrap().2;
         let rules = [Transport::Tcp, Transport::Udp].map(|protocol| Backend {
             protocol,
             address: "127.0.0.1".into(),
@@ -76,11 +71,7 @@ async fn remaps_tcp_and_udp_then_withdraws_both_sockets() {
             tokio::task::yield_now().await;
         };
         let (mut original_target, _) = game.accept().await.unwrap();
-        let mapped = TcpListener::bind("127.0.0.1:0")
-            .await
-            .unwrap()
-            .local_addr()
-            .unwrap();
+        let mapped = loopback_sockets().await.unwrap().2;
         for rule in &rules {
             commands
                 .send(Command::Bind {

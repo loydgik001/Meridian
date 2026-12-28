@@ -59,7 +59,7 @@ fn main() {
 
 ### Prepare the plugin directory
 
-Create `package/demo/plugin.toml` to declare chat support and a nickname field. The `path` value names the executable you will copy into this directory after building.
+Create `package/demo/plugin.toml` and use `[account]` to bind `nickname` to **Player profile**. Hosting and joining use the same saved nickname. The `path` value names the executable you will copy into this directory after building.
 
 ```toml
 protocol = 1
@@ -71,6 +71,12 @@ description = "description"
 [entry]
 type = "exe"
 path = "demo.exe"
+
+[account]
+provider = "demo"
+mode = "profile"
+name = "plugin_name"
+field = "nickname"
 
 [room]
 implementation = "plugin"
@@ -108,10 +114,11 @@ cargo build --release
 Copy-Item ./target/release/demo.exe ./package/demo/ -Force
 $cli = '../Meridian/dist/Release/meridian.exe'
 & $cli --data-dir ./test-state --plugins ./package plugins
-& $cli --data-dir ./test-state --plugins ./package host demo nickname=Alex
+& $cli --data-dir ./test-state --plugins ./package player demo nickname=Alex
+& $cli --data-dir ./test-state --plugins ./package host demo
 ```
 
-The `--plugins` option points to the parent of the plugin directory. The `--data-dir` option writes settings and history for this exercise to `test-state`. The first CLI command should list `demo`. Once the second command reports a connection, enter `chat hello` and look for `<Alex> hello`. Enter `quit` to close the session. To distribute the example, archive the contents of `package/demo/` as `demo-windows-x64.zip` with `plugin.toml` at the archive root.
+The `--plugins` option points to the parent of the plugin directory. The `--data-dir` option writes settings and history for this exercise to `test-state`. The first CLI command should list `demo`. The second saves the nickname. Once the third reports a connection, enter `chat hello` and look for `<Alex> hello`. Enter `quit` to close the session. To distribute the example, archive the contents of `package/demo/` as `demo-windows-x64.zip` with `plugin.toml` at the archive root.
 
 ## Diagnose startup and communication problems
 

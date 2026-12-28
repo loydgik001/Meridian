@@ -1,18 +1,23 @@
 use crate::{account::Login, invite::Invite, network, session::Session};
 use multiplayer_sdk::{
-    Commands, Event, LinkInfo, Packet, Request, Result, Role, Room,
+    Commands, Event, LinkInfo, LinkRoute, Packet, Request, Result, Role, Room,
     capabilities::Purpose,
     emit,
     room::{self, Connection, Input, Rejection},
 };
-use std::{rc::Rc, time::Duration};
+use std::{
+    mem::{align_of, size_of},
+    rc::Rc,
+    time::Duration,
+};
 use steamworks::{
     SteamError, SteamId,
     networking_sockets::{NetConnection, NetworkingSockets},
     networking_types::{
-        AppNetConnectionEnd, ListenSocketEvent, NetConnectionEnd,
+        AppNetConnectionEnd, ListenSocketEvent, NetConnectionEnd, NetConnectionInfo,
         NetworkingConnectionState as State, SendFlags,
     },
+    sys,
 };
 use tokio::{
     sync::{mpsc, oneshot},
@@ -183,10 +188,30 @@ fn quality_percent(value: f32) -> Option<u8> {
         .then(|| (value * 100.0).round() as u8)
 }
 
+fn link_route(info: NetConnectionInfo) -> Option<LinkRoute> {
+    if !matches!(info.state(), Ok(State::Connected)) {
+        return None;
+    }
+    const {
+        assert!(size_of::<NetConnectionInfo>() == size_of::<sys::SteamNetConnectionInfo_t>());
+        assert!(align_of::<NetConnectionInfo>() == align_of::<sys::SteamNetConnectionInfo_t>());
+    }
+    // SAFETY: steamworks 0.13.1 wraps a single SteamNetConnectionInfo_t with no
+    // flags accessor. Equal size puts that field at offset zero.
+    let raw = std::ptr::from_ref(&info).cast::<sys::SteamNetConnectionInfo_t>();
+    let flags = unsafe { (*raw).m_nFlags };
+    if flags & sys::k_nSteamNetworkConnectionInfoFlags_Relayed != 0 {
+        Some(LinkRoute::Relay)
+    } else {
+        Some(LinkRoute::Direct)
+    }
+}
+
 impl Peer {
     fn link_info(&self, id: u64) -> LinkInfo {
         let mut info = LinkInfo {
             id: id.to_string(),
+            route: self.connection.info().ok().and_then(link_route),
             ..Default::default()
         };
         if let Ok((status, _)) = self
@@ -311,5 +336,25 @@ impl Connection for Peer {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sys::ESteamNetworkingConnectionState as ConnectionState;
+
+    #[test]
+    fn route_follows_the_relay_bit_only_after_connection() {
+        // Zero initializes an invalid identity and the None connection state.
+        let mut raw: sys::SteamNetConnectionInfo_t = unsafe { std::mem::zeroed() };
+        raw.m_eState = ConnectionState::k_ESteamNetworkingConnectionState_FindingRoute;
+        assert_eq!(link_route(raw.into()), None);
+
+        raw.m_eState = ConnectionState::k_ESteamNetworkingConnectionState_Connected;
+        raw.m_nFlags = sys::k_nSteamNetworkConnectionInfoFlags_DualWifi;
+        assert_eq!(link_route(raw.into()), Some(LinkRoute::Direct));
+        raw.m_nFlags |= sys::k_nSteamNetworkConnectionInfoFlags_Relayed;
+        assert_eq!(link_route(raw.into()), Some(LinkRoute::Relay));
     }
 }

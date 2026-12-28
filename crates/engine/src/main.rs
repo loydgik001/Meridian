@@ -7,7 +7,10 @@ mod settings;
 use session::{Phase, Session};
 
 use manifest::{Manifest, valid_name};
-use multiplayer_sdk::{AccountAction, Event, MAX_LINE, Request, Result, Role, emit, read_line};
+use multiplayer_sdk::{
+    AccountAction, AccountAvatar, Event, Identity, MAX_LINE, Request, Result, Role, emit,
+    read_line, valid_rgba,
+};
 use plan::{Plan, Selection};
 use serde_json::json;
 use settings::{Core, Profile, Settings};
@@ -47,8 +50,13 @@ fn own_process_tree() -> Result<()> {
     Ok(())
 }
 
-fn catalog(settings: &Path, roots: impl Iterator<Item = PathBuf>) -> Result<()> {
-    let mut settings = Settings::read(settings)?;
+#[derive(serde::Serialize)]
+struct Plugin {
+    path: PathBuf,
+    manifest: Manifest,
+}
+
+fn discover(roots: impl Iterator<Item = PathBuf>) -> Result<(Vec<Plugin>, Vec<PathBuf>)> {
     let mut entries = Vec::new();
     let mut ids = HashSet::new();
     let mut invalid = Vec::new();
@@ -65,26 +73,62 @@ fn catalog(settings: &Path, roots: impl Iterator<Item = PathBuf>) -> Result<()> 
         paths.sort();
         for path in paths {
             match Manifest::load(&path) {
-                Ok(m) if ids.insert(m.id.clone()) => {
-                    if let Some(profile) = settings.plugins.get_mut(&m.id) {
-                        m.restore(profile, &settings.core, false);
-                    }
-                    if let Some(list) = settings.presets.get_mut(&m.id) {
-                        for profile in list.values_mut() {
-                            m.restore(profile, &settings.core, true);
-                        }
-                    }
-                    entries.push(serde_json::json!({"path":path,"manifest":m}))
+                Ok(manifest) if ids.insert(manifest.id.clone()) => {
+                    entries.push(Plugin { path, manifest });
                 }
                 _ => invalid.push(path),
             }
         }
     }
+    Ok((entries, invalid))
+}
+
+fn catalog(settings: &Path, roots: impl Iterator<Item = PathBuf>) -> Result<()> {
+    let mut settings = Settings::read(settings)?;
+    let (entries, invalid) = discover(roots)?;
+    for plugin in &entries {
+        let manifest = &plugin.manifest;
+        if let Some(profile) = settings.plugins.get_mut(&manifest.id) {
+            manifest.restore(profile, &settings.core, false);
+        }
+        if let Some(presets) = settings.presets.get_mut(&manifest.id) {
+            for profile in presets.values_mut() {
+                manifest.restore(profile, &settings.core, true);
+            }
+        }
+    }
     println!(
         "{}",
-        serde_json::json!({"plugins":entries,"invalid":invalid,"settings":settings, "adapterFields": *manifest::ADAPTER_FIELDS})
+        json!({
+            "plugins": entries, "invalid": invalid, "settings": settings,
+            "adapterFields": *manifest::ADAPTER_FIELDS
+        })
     );
     Ok(())
+}
+
+fn valid_text(value: &str, limit: usize) -> bool {
+    value.len() <= limit && !value.chars().any(char::is_control)
+}
+
+fn valid_https(url: &str) -> bool {
+    valid_text(url, 2048)
+        && !url.chars().any(char::is_whitespace)
+        && url.strip_prefix("https://").is_some_and(|rest| {
+            let host = rest.split(['/', '?', '#']).next().unwrap();
+            !host.is_empty() && !host.contains(['@', '\\'])
+        })
+}
+
+fn valid_identity(identity: &Identity) -> bool {
+    valid_text(&identity.name, 512)
+        && identity.avatar.as_ref().is_none_or(|avatar| {
+            identity.online
+                && match avatar {
+                    AccountAvatar::Rgba(value) => valid_rgba(value),
+                    AccountAvatar::Url(url) => valid_https(url),
+                }
+        })
 }
 
 fn valid_rooms(items: &[multiplayer_sdk::Lobby], manifest: &Manifest) -> bool {
@@ -151,8 +195,8 @@ async fn query_response(
                     && items
                         .iter()
                         .all(|r| valid_name(&r.id) && r.name.len() <= 128) => {}
-            Event::Account { name, .. }
-                if action != "browse" && action != "relays" && name.len() <= 512 => {}
+            Event::Account(identity)
+                if action != "browse" && action != "relays" && valid_identity(identity) => {}
             Event::Authorize { url } if action == "login" && url.len() <= 4096 => {
                 emit(event);
                 continue;
@@ -219,7 +263,10 @@ async fn supervise() -> Result<()> {
         } else {
             let core: Core = serde_json::from_str(&line).map_err(|_| "config")?;
             core.validate()?;
-            Settings::update(&root, |s| s.core = core.clone())?;
+            let (plugins, _) = discover(args.map(PathBuf::from))?;
+            Settings::update(&root, |s| {
+                s.set_preferences(core.clone(), plugins.iter().map(|plugin| &plugin.manifest));
+            })?;
             println!("{}", json!(core));
         }
         return Ok(());
@@ -259,10 +306,22 @@ async fn supervise() -> Result<()> {
         println!("{}", json!({"disabled":disabled}));
         return Ok(());
     }
-    if action == "options" {
-        let values =
+    let mut settings = Settings::read(&root)?;
+    let current = settings.plugins.get_mut(&manifest.id).map(|profile| {
+        manifest.restore(profile, &settings.core, false);
+        &*profile
+    });
+    if action == "options" || action == "player" {
+        let mut values =
             serde_json::from_str(&read_line()?.ok_or("protocol")?).map_err(|_| "config")?;
-        let options = manifest.options(values)?;
+        let player = action == "player";
+        let options = if player {
+            manifest.validate_player(&values)?;
+            values
+        } else {
+            manifest.load_player(current, &mut values);
+            manifest.options(values)?
+        };
         let saved = Settings::update(&root, |s| {
             let profile = s
                 .plugins
@@ -272,14 +331,45 @@ async fn supervise() -> Result<()> {
                     config: Default::default(),
                     plan: Plan::default(),
                 });
-            manifest.merge_options(profile, options);
+            if player {
+                profile.config.extend(options);
+            } else {
+                manifest.merge_options(profile, options);
+            }
             manifest.restore(profile, &s.core, false);
             profile.clone()
         })?;
         println!("{}", json!({"saved":saved}));
         return Ok(());
     }
-    let settings = Settings::read(&root)?;
+    if action == "resolve" || action == "preview" {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Resolve {
+            role: Role,
+            config: std::collections::HashMap<String, String>,
+            plan: Option<Plan>,
+        }
+        let mut query: Resolve =
+            serde_json::from_str(&read_line()?.ok_or("protocol")?).map_err(|_| "config")?;
+        manifest.load_player(current, &mut query.config);
+        let resolved = manifest.resolve(query.role, query.config)?;
+        if action == "resolve" {
+            println!("{}", json!(resolved));
+        } else {
+            if query.role != Role::Host || !resolved.forwarding.enabled() {
+                return Err("ports");
+            }
+            let ports = Selection::new(
+                query.plan.unwrap_or_default(),
+                &settings.core,
+                resolved.forwarding,
+            )?
+            .resolve(&[])?;
+            println!("{}", json!({"count":ports.len()}));
+        }
+        return Ok(());
+    }
     if settings.disabled.contains(&manifest.id) && action != "save" {
         return Err("config");
     }
@@ -342,7 +432,7 @@ async fn supervise() -> Result<()> {
         None
     };
     let obj = data.as_object_mut().ok_or("protocol")?;
-    let game = obj
+    let game: Option<session::Game> = obj
         .remove("game")
         .map(serde_json::from_value)
         .transpose()
@@ -355,6 +445,7 @@ async fn supervise() -> Result<()> {
     if action != "configure" && action != "save" && action != "start" && preset.is_none() {
         return Err("protocol");
     }
+    manifest.load_player(current, &mut request.config);
     let saved = manifest.configure(&mut request, action == "save" || preset.is_some())?;
     manifest.select_transport(&mut request, &settings.adapter);
     let core = settings.core;
@@ -368,14 +459,15 @@ async fn supervise() -> Result<()> {
         Plan::default()
     };
     let selection = hosting_ports
-        .then(|| Selection::new(plan.clone(), &core, manifest.forwarding))
+        .then(|| Selection::new(plan.clone(), &core, manifest.forwarding.base))
         .transpose()?;
-    let profile = Profile {
+    let mut profile = Profile {
         role: request.role,
         config: saved.into_iter().collect(),
         plan,
     };
     if let Some(name) = preset {
+        manifest.restore(&mut profile, &core, true);
         Settings::update(&root, |s| {
             s.presets
                 .entry(manifest.id.clone())
@@ -389,6 +481,14 @@ async fn supervise() -> Result<()> {
         let saved = Settings::update(&root, |s| s.save(&manifest, profile))?;
         println!("{}", json!({"saved":saved}));
         return Ok(());
+    }
+    if let Some(selection) = &selection {
+        request.ports = selection.resolve(&[])?;
+    }
+    if let Some(game) = &game {
+        command.env("MERIDIAN_GAME_NAME", &game.name);
+    } else {
+        command.env_remove("MERIDIAN_GAME_NAME");
     }
     let mut session = Session::new(root, manifest, core, request, selection, game)?;
     own_process_tree()?;
@@ -418,5 +518,33 @@ async fn main() {
     if let Err(code) = supervise().await {
         emit(Event::Error { code: code.into() });
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn account_replies_keep_the_flat_wire_format_and_validate_optional_avatars() {
+        let old = json!({"event":"account", "online":true, "name":"Alex"});
+        let event: Event = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(serde_json::to_value(event).unwrap(), old);
+        for (avatar, valid) in [
+            (json!({"rgba":"1234abcd".repeat(1024)}), true),
+            (json!({"rgba":"abcd"}), false),
+            (json!({"url":"https://example.org/avatar.png"}), true),
+            (json!({"url":"file:///profile.png"}), false),
+            (json!({"url":"https://user@example.org/avatar.png"}), false),
+        ] {
+            let mut message = old.clone();
+            message["avatar"] = avatar;
+            let Event::Account(mut identity) = serde_json::from_value(message).unwrap() else {
+                panic!("expected account event");
+            };
+            assert_eq!(valid_identity(&identity), valid);
+            identity.online = false;
+            assert!(!valid_identity(&identity));
+        }
     }
 }

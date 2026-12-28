@@ -27,12 +27,36 @@ const OPEN: u8 = 1;
 const DATA: u8 = 2;
 const FIN: u8 = 3;
 const CLOSE: u8 = 4;
-const UDP: u8 = 5;
+pub(crate) const UDP: u8 = 5;
 const HEADER: usize = 7;
 const MAX_FLOWS: usize = 128;
 const TCP_CHUNK: usize = 16384;
 const MAX_DATAGRAM: usize = 65507;
 const IDLE: Duration = Duration::from_secs(90);
+
+/// Reserve both protocols on a single loopback port. Windows can assign a TCP
+/// port that UDP has already reserved or excluded from its dynamic range.
+pub async fn loopback_sockets() -> Result<(TcpListener, UdpSocket, SocketAddr)> {
+    for _ in 0..8 {
+        let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .map_err(|_| "bind")?;
+        let addr = tcp.local_addr().map_err(|_| "bind")?;
+        match UdpSocket::bind(addr).await {
+            Ok(udp) => return Ok((tcp, udp, addr)),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => return Err("bind"),
+        }
+    }
+    Err("bind")
+}
 
 type Out = mpsc::Sender<Packet>;
 

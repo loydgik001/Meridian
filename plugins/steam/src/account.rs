@@ -3,7 +3,9 @@ use crate::{
     lobby::player_name,
     steam::{APP_ID, TICK},
 };
-use multiplayer_sdk::{Event, Member, Request, Result, emit, room::valid_name};
+use multiplayer_sdk::{
+    AccountAvatar, Event, Identity, Member, Request, Result, emit, room::valid_name,
+};
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
@@ -39,9 +41,43 @@ pub(crate) fn social_client() -> Result<(Client, u64)> {
     Ok((client, id))
 }
 
-pub(crate) fn account_name() -> Option<String> {
-    let (client, id) = social_client().ok()?;
-    Some(player_name(client.friends().name(), id))
+fn small_avatar(client: &Client, user: SteamId) -> Option<String> {
+    let bytes = client.friends().get_friend(user).small_avatar()?;
+    let mut rgba = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        write!(rgba, "{byte:02x}").unwrap();
+    }
+    Some(rgba)
+}
+
+pub(crate) async fn identity() -> Identity {
+    let Ok((client, id)) = social_client() else {
+        return Identity::default();
+    };
+    let mut account = Identity {
+        online: true,
+        name: player_name(client.friends().name(), id),
+        avatar: None,
+    };
+    if unsafe { sys::SteamAPI_SteamUtils_v010().is_null() } {
+        return account;
+    }
+    let user = SteamId::from_raw(id);
+    let pending = client.friends().request_user_information(user, false);
+    // Steam can return the name before the avatar has reached its local cache.
+    account.avatar = timeout(Duration::from_millis(750), async {
+        loop {
+            client.process_callbacks(|_| {});
+            let avatar = small_avatar(&client, user);
+            if avatar.is_some() || !pending {
+                return avatar.map(AccountAvatar::Rgba);
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .unwrap_or_default();
+    account
 }
 
 pub(crate) struct Login {
@@ -175,11 +211,7 @@ impl Login {
             if *loaded {
                 continue;
             }
-            if let Some(bytes) = client.friends().get_friend(user).small_avatar() {
-                let mut rgba = String::with_capacity(bytes.len() * 2);
-                for byte in bytes {
-                    write!(rgba, "{byte:02x}").unwrap();
-                }
+            if let Some(rgba) = small_avatar(client, user) {
                 emit(Event::Avatar {
                     id: user.raw().to_string(),
                     rgba,

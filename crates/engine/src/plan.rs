@@ -51,6 +51,9 @@ impl Selection {
         forwarding: Forwarding,
     ) -> Result<Self> {
         plan.track.extend(plan.game_track);
+        if plan.manual.len() > forwarding.max_ports {
+            return Err("portsLimit");
+        }
         Backend::validate(&plan.manual)?;
         if plan
             .manual
@@ -78,15 +81,20 @@ impl Selection {
         !self.track.is_empty()
     }
 
-    pub fn resolve(&self) -> Result<Vec<Backend>> {
-        if self.tracking() {
-            Ok(self.merge(listeners::snapshot()?))
-        } else {
-            Ok(self.manual.clone())
+    pub fn resolve(&self, primary: &[Backend]) -> Result<Vec<Backend>> {
+        if self.manual.iter().any(|port| overlaps(primary, port)) {
+            return Err("primaryConflict");
         }
+        let ports = if self.tracking() {
+            self.merge(listeners::snapshot()?, primary)
+        } else {
+            self.manual.clone()
+        };
+        self.forwarding.check_count(ports.len())?;
+        Ok(ports)
     }
 
-    fn merge(&self, processes: Vec<Process>) -> Vec<Backend> {
+    fn merge(&self, processes: Vec<Process>, primary: &[Backend]) -> Vec<Backend> {
         let mut result = self.manual.clone();
         for owner in processes {
             if !self.track.contains(&path_key(&owner.path)) {
@@ -98,7 +106,6 @@ impl Selection {
                     Transport::Udp => &self.udp,
                 };
                 if !self.forwarding.supports(port.protocol)
-                    || result.len() >= 128
                     || self
                         .exclude
                         .iter()
@@ -107,19 +114,25 @@ impl Selection {
                 {
                     continue;
                 }
-                if result.iter().any(|p| {
-                    p.endpoint() == port.endpoint()
-                        || (p.protocol, p.port, &p.address)
-                            == (port.protocol, port.port, &port.address)
-                }) {
+                if overlaps(primary, &port) || overlaps(&result, &port) {
                     continue;
                 }
                 result.push(port);
+                if result.len() > self.forwarding.max_ports {
+                    return result;
+                }
             }
         }
         result.sort_by_key(|p| (p.exposed, p.protocol == Transport::Udp));
         result
     }
+}
+
+fn overlaps(ports: &[Backend], port: &Backend) -> bool {
+    ports.iter().any(|p| {
+        p.protocol == port.protocol
+            && (p.exposed == port.exposed || (p.port == port.port && p.address == port.address))
+    })
 }
 
 fn path_key(path: &str) -> String {
@@ -182,15 +195,52 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            selection.merge(vec![game("D:/game.exe", 9999)]),
+            selection.merge(vec![game("D:/game.exe", 9999)], &[]),
             vec![manual.clone()]
         );
         for n in [2200, 3300] {
             assert_eq!(
-                selection.merge(vec![game(r"c:\games\game.exe", n)]),
+                selection.merge(vec![game(r"c:\games\game.exe", n)], &[]),
                 vec![port(n), manual.clone()]
             );
         }
-        assert_eq!(selection.merge(vec![]), vec![manual]);
+        assert_eq!(selection.merge(vec![], &[]), vec![manual]);
+    }
+
+    #[test]
+    fn extra_plan_skips_the_primary_target_and_its_mapping_but_keeps_udp() {
+        let mut primary = port(1234);
+        primary.exposed = 8888.try_into().unwrap();
+        let rules = Forwarding {
+            tcp: true,
+            udp: true,
+            ..Default::default()
+        };
+        let mut selection = Selection::new(
+            Plan {
+                track: vec!["C:/game.exe".into()],
+                ..Default::default()
+            },
+            &Default::default(),
+            rules,
+        )
+        .unwrap();
+        let mut server = game("C:/game.exe", 8888);
+        let udp = Backend {
+            protocol: Transport::Udp,
+            ..port(1234)
+        };
+        server.ports.push(udp.clone());
+        assert_eq!(
+            selection.merge(vec![server], std::slice::from_ref(&primary)),
+            vec![udp, port(9001)]
+        );
+        for duplicate in [port(1234), port(8888)] {
+            selection.manual = vec![duplicate];
+            assert_eq!(
+                selection.resolve(std::slice::from_ref(&primary)),
+                Err("primaryConflict")
+            );
+        }
     }
 }

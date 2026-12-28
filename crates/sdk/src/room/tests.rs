@@ -1,3 +1,6 @@
+#[cfg(feature = "overlay")]
+mod overlay;
+
 use super::*;
 use crate::{
     Command, Request, Role, Room,
@@ -69,6 +72,7 @@ fn request(role: Role, password: &str) -> Request {
         room: Some(RoomCapabilities {
             implementation: Implementation::Core,
             members: true,
+            latency: true,
             moderation: true,
             chat: true,
             password: true,

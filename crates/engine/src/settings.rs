@@ -36,6 +36,7 @@ pub struct HistoryEntry {
     pub owner: String,
     pub game: Option<u32>,
     pub mode: Option<String>,
+    pub protocol: Option<String>,
 }
 
 impl HistoryEntry {
@@ -43,6 +44,10 @@ impl HistoryEntry {
         self.time <= 8640000000000000
             && crate::manifest::valid_name(&self.plugin)
             && self.mode.as_deref().is_none_or(crate::manifest::valid_name)
+            && self
+                .protocol
+                .as_deref()
+                .is_none_or(crate::manifest::valid_name)
             && self.room.len() <= 4096
             && self.owner.len() <= 256
             && !self
@@ -105,6 +110,9 @@ impl Core {
     }
 
     pub fn remembered(&self, mut plan: Plan) -> Plan {
+        if !self.remember_room {
+            return Plan::default();
+        }
         match self.remember_ports {
             RememberPorts::All => (),
             RememberPorts::Tracked => plan.manual.clear(),
@@ -123,6 +131,26 @@ pub struct Profile {
 }
 
 impl Settings {
+    pub fn set_preferences<'a>(
+        &mut self,
+        core: Core,
+        manifests: impl IntoIterator<Item = &'a crate::manifest::Manifest>,
+    ) {
+        // Apply both policies so relaxing a preference cannot revive an older selection.
+        for profile in self.plugins.values_mut() {
+            let previous = self.core.remembered(std::mem::take(&mut profile.plan));
+            profile.plan = core.remembered(previous);
+        }
+        if !self.core.remember_room || !core.remember_room {
+            for manifest in manifests {
+                if let Some(profile) = self.plugins.get_mut(&manifest.id) {
+                    manifest.forget_room(profile);
+                }
+            }
+        }
+        self.core = core;
+    }
+
     pub fn save(&mut self, manifest: &crate::manifest::Manifest, mut profile: Profile) -> Profile {
         manifest.restore(&mut profile, &self.core, false);
         // Only a host in port-sharing mode owns the stored port selection.
@@ -150,6 +178,7 @@ impl Settings {
                     || old.room != entry.room
                     || old.owner != entry.owner
                     || old.mode != entry.mode
+                    || old.protocol != entry.protocol
                     || old.game != entry.game)
         });
         self.history.insert(0, entry.clone());

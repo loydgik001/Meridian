@@ -1,14 +1,15 @@
 use super::{
-    CONTROL, Connection, HANDSHAKE, Hello, Listing, MAX_PEERS, PeerKind, Platform, Rejection,
-    RoomSettings, Visibility, challenge, channel, valid_chat, valid_name,
+    AVATAR, CONTROL, Connection, HANDSHAKE, Hello, Listing, MAX_PEERS, PROBE, PeerKind, Platform,
+    Rejection, RoomSettings, Roster, Visibility, challenge, channel, valid_name,
 };
 use crate::{
     Backend, BannedMember, Command, Commands, Event, Invitations, Link, Member, Packet, Request,
     Result, Room,
     capabilities::{Purpose, RoomCapabilities},
     emit,
+    latency::Probe,
     provider::emit_batches,
-    valid_version,
+    valid_rgba, valid_version,
 };
 use ring::{
     hmac,
@@ -57,6 +58,7 @@ pub async fn host(
         players: RefCell::default(),
         bans: RefCell::default(),
         events: broadcast::Sender::new(64),
+        roster: RefCell::default(),
     });
     host.apply(&request.config).await?;
     let (activate, ready) = oneshot::channel();
@@ -69,6 +71,12 @@ pub async fn host(
         emit(host.room());
         host.refresh_invitations();
         host.members();
+        if features.members
+            && host.platform.shares_avatars()
+            && let Some(rgba) = host.platform.local_avatar()
+        {
+            emit(avatar_event(host.platform.id(), rgba));
+        }
         if features.moderation {
             host.report_bans();
         }
@@ -139,7 +147,22 @@ impl Failures {
 struct Player {
     name: String,
     version: Option<String>,
+    avatar: Option<String>,
+    controls: mpsc::WeakSender<Packet>,
     disconnect: Option<oneshot::Sender<Rejection>>,
+}
+
+fn avatar_event(id: u64, rgba: &str) -> Event {
+    Event::Avatar {
+        id: id.to_string(),
+        rgba: rgba.into(),
+    }
+}
+
+fn event_frame(event: &Event) -> Vec<u8> {
+    let mut data = vec![CONTROL];
+    serde_json::to_writer(&mut data, event).unwrap();
+    data
 }
 
 struct Host<P> {
@@ -153,6 +176,7 @@ struct Host<P> {
     players: RefCell<BTreeMap<u64, Player>>,
     bans: RefCell<BTreeMap<u64, String>>,
     events: broadcast::Sender<Vec<u8>>,
+    roster: RefCell<Roster>,
 }
 
 impl<P: Platform> Host<P> {
@@ -167,15 +191,16 @@ impl<P: Platform> Host<P> {
 
     async fn handle(&self, command: Command, ports: &watch::Sender<Vec<Backend>>) -> Result<()> {
         match command {
+            Command::Probe { id, token } if self.features.latency => {
+                if let Some(mut probe) = self.roster.borrow_mut().start_probe(id.clone(), token) {
+                    probe.peer = self.platform.id().to_string();
+                    self.send_probe(&id, probe);
+                }
+            }
             Command::Ports { ports: next } => {
                 ports.send_replace(next);
             }
-            Command::Chat { text } if self.features.chat => {
-                self.broadcast(Event::Chat {
-                    name: self.platform.name().into(),
-                    text,
-                });
-            }
+            Command::Chat { text } => self.chat(self.platform.id(), &text)?,
             Command::Configure { config } => {
                 let result = self.apply(&config).await;
                 if result.is_ok() {
@@ -203,6 +228,23 @@ impl<P: Platform> Host<P> {
             _ => return Err("protocol"),
         }
         Ok(())
+    }
+
+    fn chat(&self, sender: u64, text: &str) -> Result<()> {
+        let event = self
+            .roster
+            .borrow()
+            .chat(&sender.to_string(), text)
+            .ok_or("protocol")?;
+        self.broadcast(event);
+        Ok(())
+    }
+
+    fn send_probe(&self, target: &str, probe: Probe) {
+        let id = target.parse::<u64>().unwrap();
+        if let Some(peer) = self.players.borrow()[&id].controls.upgrade() {
+            let _ = peer.try_send(probe.packet());
+        }
     }
 
     fn moderation_target(&self, value: &str) -> Option<u64> {
@@ -275,25 +317,65 @@ impl<P: Platform> Host<P> {
         }
     }
 
-    fn broadcast(&self, mut event: Event) {
-        let mut data = vec![CONTROL];
-        serde_json::to_writer(&mut data, &event).unwrap();
-        let _ = self.events.send(data);
-        if let Event::Members { items } = &mut event {
-            for member in items.iter_mut() {
+    fn broadcast(&self, event: Event) {
+        if self.features.members || !matches!(event, Event::Members { .. }) {
+            let _ = self.events.send(event_frame(&event));
+        }
+        let Event::Members { mut items } = event else {
+            emit(event);
+            return;
+        };
+        for member in &mut items {
+            if self.features.members {
                 let id = member.id.parse().unwrap();
                 member.identify(&self.platform, id, self.platform.peer_kind(id).unwrap());
             }
-            self.platform.track_avatars(items);
+            member.can_chat = (!self.features.chat).then_some(false);
+            member.can_probe = self.features.latency
+                && !member.host
+                && self.platform.supports_probe(member.version.as_deref());
         }
-        emit(event);
+        if self.features.members {
+            self.platform.track_avatars(&items);
+            self.roster.borrow_mut().publish(items);
+            self.platform.refresh_avatars();
+        } else {
+            self.roster.borrow_mut().replace(&items);
+        }
+    }
+
+    fn receive_avatar(&self, id: u64, bytes: &[u8]) -> Result<()> {
+        let rgba = std::str::from_utf8(bytes).map_err(|_| "protocol")?;
+        let mut players = self.players.borrow_mut();
+        let player = players.get_mut(&id).unwrap();
+        if player.avatar.is_some() || !valid_rgba(rgba) {
+            return Err("protocol");
+        }
+        player.avatar = Some(rgba.into());
+        self.broadcast(avatar_event(id, rgba));
+        Ok(())
+    }
+
+    fn avatar_snapshot(&self) -> Vec<Vec<u8>> {
+        let mut frames = Vec::new();
+        if self.features.members && self.platform.shares_avatars() {
+            if let Some(rgba) = self.platform.local_avatar() {
+                frames.push(event_frame(&avatar_event(self.platform.id(), rgba)));
+            }
+            for (&id, player) in self.players.borrow().iter() {
+                if let Some(rgba) = &player.avatar {
+                    frames.push(event_frame(&avatar_event(id, rgba)));
+                }
+            }
+        }
+        frames
     }
 
     fn members(&self) {
         if let Some(listing) = self.listing.borrow().as_ref() {
             listing.update_count(self.players.borrow().len() + 1);
         }
-        if !self.features.members {
+        if !self.features.members && !self.features.chat && !self.features.latency {
             return;
         }
         let mut items = vec![Member {
@@ -310,7 +392,6 @@ impl<P: Platform> Host<P> {
             ..Default::default()
         }));
         self.broadcast(Event::Members { items });
-        self.platform.refresh_avatars();
     }
 
     fn refresh_profiles(&self) {
@@ -326,7 +407,7 @@ impl<P: Platform> Host<P> {
                 changed = true;
             }
         }
-        if changed && self.features.members {
+        if changed {
             self.members();
         }
     }
@@ -429,16 +510,27 @@ impl<P: Platform> Host<P> {
         }
         let host = self.clone();
         let (link, input, output) = channel(move |bytes| {
-            let text = std::str::from_utf8(bytes).map_err(|_| "protocol")?;
-            if !host.features.chat || !valid_chat(text) {
-                return Err("protocol");
+            if let Some(rgba) = bytes.strip_prefix(&[AVATAR])
+                && host.features.members
+                && host.platform.shares_avatars()
+            {
+                return host.receive_avatar(id, rgba);
             }
-            let name = host.players.borrow()[&id].name.clone();
-            host.broadcast(Event::Chat {
-                name,
-                text: text.into(),
-            });
-            Ok(())
+            if let Some(payload) = bytes.strip_prefix(&[PROBE])
+                && host.features.latency
+            {
+                let probe = Probe::parse(payload)?;
+                if let Some((target, packet)) = host.roster.borrow_mut().route_probe(
+                    &host.platform.id().to_string(),
+                    &id.to_string(),
+                    probe,
+                ) {
+                    host.send_probe(&target, packet);
+                }
+                return Ok(());
+            }
+            let text = std::str::from_utf8(bytes).map_err(|_| "protocol")?;
+            host.chat(id, text)
         });
         let tx = link.tx.clone();
         if accepted.try_send(link).is_err() {
@@ -451,17 +543,26 @@ impl<P: Platform> Host<P> {
             Player {
                 name: hello.name,
                 version: hello.version,
+                avatar: None,
+                controls: tx.downgrade(),
                 disconnect: Some(disconnect),
             },
         );
         self.members();
         if self.features.members {
-            input.listed_peer.set(Some(id));
+            input.listed_peer.send_replace(Some(id));
         }
+        // Only the new peer needs existing portraits, after its initial roster.
+        let mut initial = self.avatar_snapshot();
         let forward = async {
             while let Ok(data) = events.recv().await {
                 if tx.send(Packet::Reliable(data)).await.is_err() {
                     break;
+                }
+                for frame in initial.drain(..) {
+                    if tx.send(Packet::Reliable(frame)).await.is_err() {
+                        return;
+                    }
                 }
             }
         };

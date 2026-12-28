@@ -17,7 +17,7 @@ $manifest = (Resolve-Path ./package/demo/plugin.toml).Path
 & $engine start $manifest $dataDir
 ```
 
-Write a single request line to the `start` process. Set `role` to `host` or `join`. The `config` object maps field keys to strings.
+Write a single request line to the `start` process. Set `role` to `host` or `join`. The `config` object maps field keys to strings. The client can include a `game` object such as `{"id":123,"name":"Example"}`. The engine records the game ID in session history and passes the name to the plugin in the `MERIDIAN_GAME_NAME` environment variable.
 
 ```json
 {"protocol":1,"plugin":"demo","role":"host","config":{"nickname":"Alex"}}
@@ -35,15 +35,35 @@ Prefix these arguments with `multiplayer_engine.exe`. In the table, `DATA` is th
 | --- | --- |
 | `catalog DATA ROOT...` | Returns `plugins`, `invalid`, `settings` and `adapterFields`. |
 | `listeners` | Returns a snapshot of local processes and listening ports. |
-| `preferences DATA`, `adapter DATA` | Send the complete core settings or shared adapter settings object and receive the saved values. |
+| `resolve FILE DATA` | Send `role` and `config` to receive `options`, `room`, `forwarding` and `lan`. |
+| `preview FILE DATA` | Send the host's `role`, `config` and optional `plan` to receive the valid port count in `count`. |
+| `preferences DATA [ROOT...]` | Send the complete core settings object and receive the saved values. Pass the same plugin roots as for `catalog` so the engine can clear room fields declared by installed plugins when you disable `rememberRoom`. |
+| `adapter DATA` | Send the complete shared adapter settings object and receive the saved values. |
 | `history DATA` | Send `{"time":123}` to remove the entry with that timestamp or `{"all":true}` to clear history. Returns `items`. |
 | `enable FILE DATA` | Send `{"enabled":true}` or `{"enabled":false}` and receive the `disabled` list. |
-| `options FILE DATA` | Send the complete plugin settings object directly, such as `{"nickname":"Alex"}`. Omitted fields use their defaults. Room fields and unknown keys cause a `config` error. Returns `saved`. |
-| `save FILE DATA`, `configure FILE DATA` | Send session configuration and receive `saved`. The `save` action accepts omitted secrets. The `configure` action validates the request as for startup. |
+| `player FILE DATA` | Send one or more fields referenced by `[account]`, such as `{"player":"Alex"}`. Merges values for this plugin ID and returns `saved`. An empty string clears an optional avatar. |
+| `options FILE DATA` | Send the complete plugin settings object directly, such as `{"mode":"ports"}`. Omitted fields use their defaults. A field with purpose `room_protocol` may accompany the settings to resolve visibility. Only plugin settings are saved. Other room fields and unknown keys cause a `config` error. Returns `saved`. |
+| `save FILE DATA`, `configure FILE DATA` | Send session configuration and receive `saved`. The `save` action accepts omitted secrets. The `configure` action checks configuration fields against startup requirements. |
 | `preset FILE DATA`, `forget FILE DATA` | For `preset`, include `name` in the configuration to save a named preset. For `forget`, send `{"name":"Coop"}` to remove it. |
 | `ACTION FILE DATA` | `ACTION` can be `account`, `login`, `logout`, `browse` or `relays`. Relay queries use the saved account mode. Append `anonymous` or `client` to override it for this query. |
 
 The `options` action handles settings for both roles and skips `secret` fields. The engine merges the settings into the existing profile, keeps its role and applies `rememberRoom` and `rememberPorts` to the room draft and port plan.
+
+The `resolve`, `preview` and `start` actions fill in omitted player fields from the saved profile. Explicit player fields in `start` apply to that session only. The `options` action preserves player data. The engine filters player fields from room presets on both save and load.
+
+Disabling `rememberRoom` clears the last port plan for every plugin, including manual ports, tracked paths and exclusions. With room memory enabled, `rememberPorts` determines which selections to keep. Users save and load named presets separately.
+
+### Resolve capabilities and preview ports
+
+The `catalog` response includes base capabilities and conditional rules from the [manifest](Plugins.en.md). Call `resolve` when an option or invite changes, for example with `{"role":"join","config":{"invite":"U/XXXX-XXXX-XXXX-XXXX"}}`. The engine applies the longest match from `invite_prefixes` and resolves active `choice` and `toggle` fields in order, applying manifest defaults for missing values. The `options` object contains only these active options. Each of `room` and `forwarding` reflects its first matching override applied to its base values. When `lan` is `true`, forwarding is disabled. At startup the engine resolves the configuration again and passes the selected SDK parameters to the plugin.
+
+A host with forwarding enabled can call `preview` before opening the room. With the [room protocol example](Plugins.en.md), this request returns `{"count":1}` on success.
+
+```json
+{"role":"host","config":{"room_protocol":"scaffolding"},"plan":{"manual":[{"protocol":"tcp","address":"127.0.0.1","port":25565,"exposed":25565}],"track":[],"exclude":""}}
+```
+
+Both `preview` and `start` merge manual rules with current listeners and check the count against `port_selection` and `max_ports`. The `portsRequired` error means the plan needs a valid port. The `portsLimit` error means it exceeds the limit. Listeners can change between calls. Both `resolve` and `preview` are read-only queries.
 
 ## Plugin entry and framing
 
@@ -63,6 +83,8 @@ The query process reads the action from its arguments, writes the result to stdo
 | `browse` | Up to 50 entries in `rooms.items`. Each contains `id`, `name`, `host`, `code`, `count`, `limit`, `locked` and `friend`. Optional `mode` must match a mode value from the manifest. | 25 s |
 | `relays` | Up to 512 entries in `relays.items`. Each contains `id`, `name` and `ping` in milliseconds or `null` if unknown. Anonymous queries set `FLSL_ANONYMOUS=1`. | 55 s |
 
+A signed-in `account` event can include an `avatar`. Plugins such as Steam can supply `{"rgba":"…"}` with 8,192 hex characters representing a 32×32 RGBA image. Plugins with an HTTPS image URL can supply `{"url":"https://example.org/avatar.png"}`. The UI uses the first character of the name when the avatar is missing.
+
 For `browse`, the Steam plugin lists successfully refreshed friend rooms first, then merges public results by room ID. A room whose refresh times out appears only if the public list also includes it. The plugin excludes rooms for which Steam explicitly reports a failed refresh.
 
 ## Port sharing and LAN
@@ -79,7 +101,7 @@ The engine resolves the port plan, selects fields visible to the current role an
 {"protocol":1,"plugin":"bridge","role":"host","config":{"mode":"ports"},"ports":[{"protocol":"udp","address":"127.0.0.1","port":27015,"exposed":27016}],"purposes":{"invite_code":"invite"},"forwarding":{"implementation":"core","tcp":true,"udp":true,"approval":true,"remapping":true}}
 ```
 
-The game listens on `port` and the guest sees `exposed`. Use a loopback, private or link-local IPv4 address. Ports range from 1 to 65535. Each protocol and exposed port pair must be unique. A plan can share up to 128 ports.
+The game listens on `port` and the guest sees `exposed`. Use a loopback, private or link-local IPv4 address. Ports range from 1 to 65535. Each protocol and exposed port pair must be unique. The default values are 128 for `max_ports`, `deferred` for `port_selection` and `false` for `extra_ports`. These fields can be omitted at their defaults.
 
 Only a host in port-sharing mode can update the saved port plan. The core setting `trackGame` defaults to `true`. The optional `plan.gameTrack` field specifies the absolute path to a single game executable to track for this session only. The engine omits this field from saved profiles and presets. Together, `gameTrack` and `track` accept up to 32 absolute EXE paths. On Windows, the engine matches paths case-insensitively and treats `/` and `\` as equivalent.
 
@@ -90,9 +112,22 @@ Once ready, the host plugin reports an invite code and address. The `peers.count
 {"event":"peers","count":1}
 ```
 
-During the session the host can replace the entire plan with `{"command":"plan","plan":{"manual":[],"track":[],"gameTrack":"C:/Games/Game.exe","exclude":""}}`. When endpoints change, the engine sends the entire list to the plugin. The command `{"command":"ports","ports":[]}` withdraws all ports. If a periodic process scan fails, the engine keeps the last port list and retries. It reports `{"event":"notice","code":"processes"}` once per series of consecutive failures.
+During the session the host can replace the editable plan with `{"command":"plan","plan":{"manual":[],"track":[],"gameTrack":"C:/Games/Game.exe","exclude":""}}`. The engine returns `null` in `configured.error` on success or an error code on failure. When ports change, the engine sends a `ports` command to the plugin and a `sharing` event to the client with the complete list. Under `deferred`, `{"command":"ports","ports":[]}` withdraws all ports. A `required` list needs at least one port. The `fixed` policy locks the initial list and returns `portsFixed` for attempts to edit it.
+
+When a periodic scan fails, the engine keeps the last port list and retries. It sends one `notice` per series of identical failures with code `processes`, `portsRequired` or `portsLimit`.
 
 When a shared TCP port points to a different address or port, the SDK closes existing connections and routes new ones to the new target. The host forwards up to 128 simultaneous TCP connections per guest per shared port. At that limit the SDK rejects new connections.
+
+### Fixed primary ports and extra ports
+
+With `extra_ports` enabled, the engine sends the fixed list to the host client in `primary` during startup and to the plugin in the startup request's `ports` field. Extra ports start empty. The host can update them with `plan` once `features.extraPorts` is `true`. Earlier attempts return `portsFixed`. This host selected TCP 25565 before opening the room and later shared UDP 24454.
+
+```jsonl
+{"event":"primary","ports":[{"protocol":"tcp","address":"127.0.0.1","port":25565,"exposed":25565}]}
+{"event":"sharing","ports":[{"protocol":"udp","address":"127.0.0.1","port":24454,"exposed":24454}]}
+```
+
+In-session `plan`, `ports` and `sharing` messages and guest `offers`, `bind` and `bindings` messages apply only to extra ports. For each protocol, process tracking skips any rule that matches a primary service address and port or its exposed port. A conflicting manual rule returns `primaryConflict` and leaves the existing plan in effect. The extra plan lasts for this session. The room preferences control how the engine saves primary ports. The plugin connects the extra channel for peers that negotiated it and supplies the game endpoint to guests in `ready.address`.
 
 ### Guest bindings
 
@@ -121,25 +156,51 @@ With `request.lan = true`, a guest reports the host address in `ready.address`, 
 The `room` event reports the room name and player limit. Each `members` event replaces the complete roster with up to 256 members. IDs are unique strings. At most one entry can set `host` and at most one can set `isSelf`. These events show the host's view.
 
 ```jsonl
+{"event":"features","chat":true,"latency":true,"moderation":false,"extraPorts":true}
 {"event":"room","name":"Coop","limit":8}
-{"event":"members","items":[{"id":"1","name":"Alex","host":true,"isSelf":true,"version":"0.1.0"},{"id":"2","name":"Bo","host":false,"profileUrl":"https://example.org/players/2"},{"id":"3","name":"Guest","host":false,"anonymous":true}]}
+{"event":"details","description":"Survival","game":"Minecraft"}
+{"event":"members","items":[{"id":"1","name":"Alex","host":true,"isSelf":true,"version":"0.2.0","canChat":true},{"id":"2","name":"Bo","host":false,"canProbe":true,"canChat":true,"profileUrl":"https://example.org/players/2"},{"id":"3","name":"Guest","host":false,"anonymous":true,"canChat":false}]}
 ```
 
+- After `ready`, plugins can send `features` as negotiation progresses. Each update supplies all three booleans, `chat`, `latency` and `moderation`. The engine intersects each flag with the room capabilities resolved at startup and sends the result to the client. Startup room capabilities apply until the first update. Disabling probes cancels pending requests. Disabling moderation clears the engine's cached ban list.
+- The `extraPorts` flag indicates whether the current role can use extra ports. It defaults to `false` at startup and when omitted. Enabling it requires `forwarding.extra_ports` to be `true` at startup. Hosts can enable it immediately after `ready` to configure ports before anyone joins. Guests enable it once their connection negotiates support, then they can approve or remap extra ports.
+- The `details` event updates `description` (up to 1,024 UTF-8 bytes) and the optional `game` name (up to 256 UTF-8 bytes). Both exclude control characters. Send `{"event":"details","description":"","game":null}` to clear these values.
+- The `canChat` flag indicates whether a member can participate in room chat. If omitted, the room setting applies. The engine ignores outgoing chat commands when the local member's `canChat` is `false`. The `canProbe` flag indicates whether this client can measure that member. Clients use the latest `features` and `members` events to determine available actions. Plugins republish the roster when permissions change.
 - The `isSelf` flag identifies the local member, whose host flag must match the local role. Anonymous members set `anonymous` and omit `profileUrl`. Account members can supply an HTTPS profile link and plugin `version`. When avatars are enabled, `avatar` carries a current member's `id` and `rgba` with 8,192 hexadecimal characters representing 32×32 RGBA pixels.
 - For host changes to `live` fields, the engine sends only the changed fields, such as `{"command":"configure","config":{"capacity":"6"}}`. Reply within 20 seconds with `{"event":"configured","error":null}` or set `error` to an error code. Process one configuration change at a time.
 - The command `{"command":"chat","text":"hello"}` corresponds to `{"event":"chat","name":"Alex","text":"hello"}`. Text must contain visible characters and fit in 1,024 UTF-8 bytes, excluding control characters.
 
-### Connection quality for one member
+### Routes and transport quality
 
-Plugins with `room.members` enabled can send an optional `link` event for a remote member in the current roster. The required `id` identifies a peer connected directly to this client. Steam hosts can observe each guest. Guests can observe their connection to the host.
+With `room.members` enabled, a plugin can send a `link` snapshot for a remote member on the current roster. The `id` field is required. The `route` field takes `direct`, `relay` (a transport relay) or `viaHost` (forwarded by the room host). In an SDK room, each guest sees `viaHost` for the other guests.
 
-```json
-{"event":"link","id":"2","ping":25,"localQuality":99,"remoteQuality":100}
+```jsonl
+{"event":"link","id":"2","route":"relay","ping":25,"localQuality":99,"remoteQuality":100}
+{"event":"link","id":"2","route":"direct"}
 ```
 
-The `ping` value is the round-trip time in milliseconds, expressed as a nonnegative integer. The `localQuality` value measures packet delivery to the local device on the downlink. The `remoteQuality` value measures delivery to the peer on the uplink. Both are integer percentages from 0 to 100. All three measurements are optional. Each event replaces the complete snapshot for one member. Clear previous values for omitted measurements, which are currently unavailable. Keep measurements across roster updates for members who are still present and clear them on departure or session end.
+The `ping` field reports the transport round-trip time in nonnegative integer milliseconds. The `localQuality` and `remoteQuality` fields measure delivery to the local device and the peer respectively, as integer percentages from 0 to 100. The route and all measurements are optional. Each event replaces the entire link snapshot for one member. The second example shows a direct route and clears the previous latency and delivery rates. Keep snapshots by ID across roster updates and clear them on departure or session end.
 
 The [Steam plugin](../plugins/steam/src/steam.rs) samples each connection through the local Steam SDK about every two seconds and sends changes only to the local engine. The engine ignores samples arriving after a member leaves. The room protocol rejects `link` events sent by remote peers.
+
+### Measure end-to-end round trips on demand
+
+Enable `room.members` and `room.latency` in the manifest. In `members`, the plugin sets `canProbe` to `true` for remote members this client can measure. It defaults to `false`. During the `active` phase, the engine accepts `probe` with an optional `id`. Omit `id` to measure all eligible members. The client and engine exchange the following messages.
+
+```jsonl
+{"command":"probe","id":"2"}
+{"event":"probing","ids":["2"]}
+{"event":"latency","id":"2","ms":42}
+```
+
+The `probing.ids` list includes only newly started measurements. It skips the local member, ineligible peers and pending requests, so it may be empty. The engine assigns a `u64` `token` to each target and sends one command per target to the plugin. The plugin returns the same `id` and `token` with the round-trip time measured at the initiator in milliseconds (`u32`).
+
+```jsonl
+{"command":"probe","id":"2","token":7}
+{"event":"latency","id":"2","token":7,"ms":42}
+```
+
+The engine matches the reply and strips the `token` before notifying the client. After five seconds without a valid reply, it sends `{"event":"latency","id":"2","ms":null}`. It cancels pending requests when a member leaves or loses eligibility and ignores stale or duplicate replies. Clients track probe status and results per member independently of `link` snapshots. Between guests, the measurement includes both the request and the echo passing through the host.
 
 ### Kick, ban and unban
 
@@ -147,7 +208,7 @@ With `room.moderation` enabled, only the host in an active session can manage me
 
 ```jsonl
 {"command":"ban","id":"2"}
-{"event":"members","items":[{"id":"1","name":"Alex","host":true,"isSelf":true,"version":"0.1.0"},{"id":"3","name":"Guest","host":false,"anonymous":true}]}
+{"event":"members","items":[{"id":"1","name":"Alex","host":true,"isSelf":true,"version":"0.2.0"},{"id":"3","name":"Guest","host":false,"anonymous":true}]}
 {"event":"bans","items":[{"id":"2","name":"Bo"}]}
 {"command":"unban","id":"2"}
 {"event":"bans","items":[]}

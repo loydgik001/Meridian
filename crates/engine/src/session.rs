@@ -2,10 +2,13 @@ use crate::{
     manifest::{Manifest, valid_name},
     plan::{Plan, Selection},
     settings::{Core, HistoryEntry, Profile, Settings},
+    valid_https, valid_rgba, valid_text,
 };
 use multiplayer_sdk::{
-    Backend, BannedMember, Command, Endpoint, Event, Friend, MAX_LINE, Member, Request, Result,
-    Role, capabilities::Purpose, emit, read_line, valid_version,
+    Backend, BannedMember, Command, Endpoint, Event, Friend, MAX_LINE, MAX_MEMBERS, Member,
+    Request, Result, Role,
+    capabilities::{PortSelection, Purpose, RoomCapabilities},
+    emit, read_line, valid_version,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -23,12 +26,13 @@ use tokio::{
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(155);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Game {
     id: u32,
-    name: String,
+    pub name: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
@@ -45,6 +49,62 @@ enum MemberRole {
     Local,
     Host,
     Guest,
+}
+
+struct RoomMember {
+    role: MemberRole,
+    can_probe: bool,
+}
+
+struct Probe {
+    token: u64,
+    deadline: Instant,
+    sent: bool,
+}
+
+#[derive(Default)]
+struct Probes {
+    last_token: u64,
+    pending: HashMap<String, Probe>,
+}
+
+impl Probes {
+    fn expire(&mut self, now: Instant) {
+        self.pending.retain(|id, probe| {
+            if probe.deadline <= now {
+                latency(id, None);
+                return false;
+            }
+            true
+        });
+    }
+
+    // Dispatch one command per turn so a full roster cannot block the plugin's output pipe.
+    async fn next(&mut self) -> Option<Command> {
+        let Some(deadline) = self.pending.values().map(|p| p.deadline).min() else {
+            return std::future::pending().await;
+        };
+        if self.pending.values().all(|p| p.sent) {
+            sleep_until(deadline).await;
+        }
+        self.expire(Instant::now());
+        let (id, probe) = self.pending.iter_mut().find(|(_, p)| !p.sent)?;
+        probe.sent = true;
+        Some(Command::Probe {
+            id: id.clone(),
+            token: probe.token,
+        })
+    }
+
+    fn finish(&mut self, id: &str, token: u64, ms: u32) {
+        if let Some(probe) = self.pending.get(id)
+            && probe.sent
+            && probe.token == token
+        {
+            latency(id, (Instant::now() < probe.deadline).then_some(ms));
+            self.pending.remove(id);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -98,12 +158,17 @@ pub struct Session {
     core: Core,
     request: Request,
     selection: Option<Selection>,
+    primary: Vec<Backend>,
     phase: Phase,
+    negotiated: Option<RoomCapabilities>,
+    extra_ports: bool,
+    chat_allowed: bool,
     entry: HistoryEntry,
     pending_profile: Option<Profile>,
     invitations: Invitations,
     offered: HashSet<Endpoint>,
-    members: HashMap<String, MemberRole>,
+    members: HashMap<String, RoomMember>,
+    probes: Probes,
     banned: HashSet<String>,
     ban_batch: Vec<BannedMember>,
     configuring: Option<HashMap<String, String>>,
@@ -140,6 +205,10 @@ impl Session {
             owner: String::new(),
             game: game.map(|g| g.id),
             mode: manifest.network_mode(&request).map(str::to_owned),
+            protocol: manifest
+                .purpose(Purpose::RoomProtocol)
+                .and_then(|key| request.config.get(key))
+                .cloned(),
         };
         Ok(Self {
             root,
@@ -147,12 +216,17 @@ impl Session {
             core,
             request,
             selection,
+            primary: Vec::new(),
             phase: Phase::Idle,
+            negotiated: None,
+            extra_ports: false,
+            chat_allowed: true,
             entry,
             pending_profile: None,
             invitations: Invitations::default(),
             offered: HashSet::new(),
             members: HashMap::new(),
+            probes: Probes::default(),
             banned: HashSet::new(),
             ban_batch: Vec::new(),
             configuring: None,
@@ -171,7 +245,11 @@ impl Session {
             return;
         }
         match Settings::update(&self.root, |s| {
-            let saved = profile.map(|values| s.save(&self.manifest, values));
+            let saved = profile.map(|mut values| {
+                self.manifest
+                    .retain_player(s.plugins.get(&self.manifest.id), &mut values);
+                s.save(&self.manifest, values)
+            });
             let history = self.core.history.then(|| {
                 s.record(&self.entry, first);
                 s.history.clone()
@@ -196,8 +274,12 @@ impl Session {
             && !self.manifest.anonymous(|key| self.request.config.get(key))
     }
 
+    fn room(&self) -> RoomCapabilities {
+        self.negotiated.unwrap_or(self.manifest.room.base)
+    }
+
     fn can_moderate(&self) -> bool {
-        self.phase == Phase::Active && self.entry.host && self.manifest.room.moderation
+        self.phase == Phase::Active && self.entry.host && self.room().moderation
     }
 
     fn moderation_command(&self, value: serde_json::Value) -> Option<Command> {
@@ -206,13 +288,48 @@ impl Session {
         }
         let command = serde_json::from_value(value).ok()?;
         let allowed = match &command {
-            Command::Kick { id } | Command::Ban { id } => {
-                self.members.get(id) == Some(&MemberRole::Guest)
-            }
+            Command::Kick { id } | Command::Ban { id } => self
+                .members
+                .get(id)
+                .is_some_and(|m| m.role == MemberRole::Guest),
             Command::Unban { id } => self.banned.contains(id),
             _ => false,
         };
         allowed.then_some(command)
+    }
+
+    fn begin_probes(&mut self, value: &serde_json::Value) -> Vec<String> {
+        if self.phase != Phase::Active || !self.room().latency {
+            return Vec::new();
+        }
+        let fields = value.as_object().unwrap();
+        let target = match fields.get("id") {
+            None if fields.len() == 1 => None,
+            Some(serde_json::Value::String(id)) if fields.len() == 2 => Some(id),
+            _ => return Vec::new(),
+        };
+        let now = Instant::now();
+        self.probes.expire(now);
+        let mut ids = Vec::new();
+        for (id, member) in &self.members {
+            if !member.can_probe
+                || target.is_some_and(|target| target != id)
+                || self.probes.pending.contains_key(id)
+            {
+                continue;
+            }
+            self.probes.last_token += 1;
+            self.probes.pending.insert(
+                id.clone(),
+                Probe {
+                    token: self.probes.last_token,
+                    deadline: now + PROBE_TIMEOUT,
+                    sent: false,
+                },
+            );
+            ids.push(id.clone());
+        }
+        ids
     }
 
     fn receive_bans(&mut self, items: Vec<BannedMember>, more: bool) -> Result<()> {
@@ -257,8 +374,12 @@ impl Session {
         Ok(())
     }
 
+    fn ports_available(&self) -> bool {
+        !self.manifest.forwarding.extra_ports || self.extra_ports
+    }
+
     fn approvals(&self) -> bool {
-        !self.entry.host && self.manifest.forwarding.approval
+        !self.entry.host && self.ports_available() && self.manifest.forwarding.editable().approval
     }
 
     fn configured(&mut self, error: &Option<String>) -> Result<()> {
@@ -277,17 +398,15 @@ impl Session {
             self.remember(false);
         }
         let manifest = &self.manifest;
-        save_profile(&self.root, &manifest.id, |profile, core| {
-            if core.remember_room {
-                manifest.apply_live(profile, &patch);
-            }
+        save_profile(&self.root, manifest, |profile, _| {
+            manifest.apply_live(profile, &patch);
         });
         self.request.config.extend(patch);
         Ok(())
     }
 
     fn event(&mut self, event: Event) -> Result<bool> {
-        let event = match event {
+        let mut event = match event {
             Event::Error { ref code } if valid_name(code) => {
                 emit(event);
                 return Ok(false);
@@ -303,8 +422,40 @@ impl Session {
             other if self.phase == Phase::Active => other,
             _ => return Err("protocol"),
         };
-        let ports = self.manifest.forwarding;
-        match &event {
+        let ports = self.manifest.forwarding.editable();
+        match &mut event {
+            Event::Features {
+                chat,
+                latency,
+                moderation,
+                extra_ports,
+            } => {
+                *extra_ports &= self.manifest.forwarding.extra_ports;
+                if self.extra_ports && !*extra_ports {
+                    self.selection = None;
+                    self.request.ports.clear();
+                }
+                self.extra_ports = *extra_ports;
+                if !self.approvals() {
+                    self.offered.clear();
+                }
+                let mut room = self.manifest.room.base;
+                room.chat &= *chat;
+                room.latency &= *latency;
+                room.moderation &= *moderation;
+                if !room.latency {
+                    self.probes.pending.clear();
+                }
+                if !room.moderation {
+                    self.banned.clear();
+                    self.ban_batch.clear();
+                }
+                (*chat, *latency, *moderation) = (room.chat, room.latency, room.moderation);
+                self.negotiated = Some(room);
+            }
+            Event::Details { description, game }
+                if valid_text(description, 1024)
+                    && game.as_deref().is_none_or(|s| valid_text(s, 256)) => {}
             Event::Availability { friends } if self.entry.host => {
                 let available = *friends && self.can_invite();
                 if !available {
@@ -323,12 +474,15 @@ impl Session {
                 }
             }
             Event::Members { items }
-                if self.manifest.room.members
-                    && items.len() <= 256
+                if self.room().members
+                    && items.len() <= MAX_MEMBERS
                     && items.iter().all(|m| valid_member(m, self.entry.host)) =>
             {
-                self.members = items
+                self.chat_allowed = !items
                     .iter()
+                    .any(|m| (m.is_self || self.entry.host && m.host) && m.can_chat == Some(false));
+                self.members = items
+                    .iter_mut()
                     .map(|m| {
                         let role = if m.is_self || (m.host && self.entry.host) {
                             MemberRole::Local
@@ -337,7 +491,17 @@ impl Session {
                         } else {
                             MemberRole::Guest
                         };
-                        (m.id.clone(), role)
+                        if let Some(chat) = &mut m.can_chat {
+                            *chat &= self.manifest.room.chat;
+                        }
+                        m.can_probe &= self.manifest.room.latency && role != MemberRole::Local;
+                        (
+                            m.id.clone(),
+                            RoomMember {
+                                role,
+                                can_probe: m.can_probe,
+                            },
+                        )
                     })
                     .collect();
                 if self.members.len() != items.len()
@@ -346,6 +510,9 @@ impl Session {
                 {
                     return Err("protocol");
                 }
+                self.probes
+                    .pending
+                    .retain(|id, _| self.members.get(id).is_some_and(|m| m.can_probe));
                 if let Some(owner) = items.iter().find(|m| m.host)
                     && self.entry.owner != owner.name
                 {
@@ -358,13 +525,17 @@ impl Session {
                 );
                 return Ok(true);
             }
+            Event::Latency { id, token, ms } if self.manifest.room.latency && valid_name(id) => {
+                self.probes.finish(id, *token, *ms);
+                return Ok(true);
+            }
             Event::Link(info)
-                if self.manifest.room.members
+                if self.room().members
                     && valid_name(&info.id)
                     && info.local_quality.is_none_or(|quality| quality <= 100)
                     && info.remote_quality.is_none_or(|quality| quality <= 100) =>
             {
-                match self.members.get(&info.id) {
+                match self.members.get(&info.id).map(|m| &m.role) {
                     // A final sample can race the roster that removed this peer.
                     None => return Ok(true),
                     Some(MemberRole::Local) => return Err("protocol"),
@@ -374,14 +545,19 @@ impl Session {
             Event::Avatar { id, rgba }
                 if self.manifest.capabilities.avatars
                     && self.members.contains_key(id)
-                    && rgba.len() == 8192
-                    && rgba.bytes().all(|b| b.is_ascii_hexdigit()) => {}
+                    && valid_rgba(rgba) => {}
             Event::Configured { error } if error.as_deref().is_none_or(valid_name) => {
                 self.configured(error)?
             }
+            Event::Offers { .. } | Event::Bindings { .. }
+                if !self.entry.host && !self.ports_available() =>
+            {
+                // The plugin can finish closing a binding after withdrawing its channel.
+                return Ok(true);
+            }
             Event::Offers { items }
                 if self.approvals()
-                    && items.len() <= 128
+                    && items.len() <= ports.max_ports
                     && items.iter().all(|o| {
                         (!o.declined || o.local.is_none() && !o.failed)
                             && ports.supports(o.endpoint.protocol)
@@ -394,7 +570,7 @@ impl Session {
                 }
             }
             Event::Chat { name, text }
-                if self.manifest.room.chat && valid_text(name, 256) && valid_message(text) => {}
+                if self.room().chat && valid_text(name, 256) && valid_message(text) => {}
             Event::Lan { local, peers } if self.request.lan => {
                 let [10, 214, subnet, id @ 1..=254] = local.octets() else {
                     return Err("protocol");
@@ -409,7 +585,7 @@ impl Session {
             Event::Bindings { ports: items }
                 if !self.entry.host
                     && ports.enabled()
-                    && items.len() <= 128
+                    && items.len() <= ports.max_ports
                     && items.iter().all(|p| ports.supports(p.protocol)) => {}
             Event::Friends { items, more } => self.invitations.receive_friends(items, *more)?,
             Event::Invited { id, sent } => self.invitations.finish(id, *sent)?,
@@ -420,10 +596,19 @@ impl Session {
     }
 
     async fn change_plan(&mut self, input: &mut ChildStdin, plan: Plan) -> Result<()> {
-        let new = Selection::new(plan.clone(), &self.core, self.manifest.forwarding)?;
-        update_ports(input, &mut self.request, &new).await?;
+        let ports = self.manifest.forwarding.editable();
+        if ports.port_selection == PortSelection::Fixed
+            || self.manifest.forwarding.extra_ports && !self.extra_ports
+        {
+            return Err("portsFixed");
+        }
+        let new = Selection::new(plan.clone(), &self.core, ports)?;
+        update_ports(input, &mut self.request, &new, &self.primary).await?;
         self.selection = Some(new);
-        save_profile(&self.root, &self.manifest.id, |profile, core| {
+        if self.manifest.forwarding.extra_ports {
+            return Ok(());
+        }
+        save_profile(&self.root, &self.manifest, |profile, core| {
             profile.plan = core.remembered(plan)
         });
         Ok(())
@@ -431,6 +616,11 @@ impl Session {
 
     async fn command(&mut self, input: &mut ChildStdin, line: String) -> Result<()> {
         let mut value: serde_json::Value = serde_json::from_str(&line).map_err(|_| "protocol")?;
+        if value["command"] == "probe" {
+            let ids = self.begin_probes(&value);
+            println!("{}", json!({"event":"probing","ids":ids}));
+            return Ok(());
+        }
         if matches!(value["command"].as_str(), Some("kick" | "ban" | "unban")) {
             if let Some(command) = self.moderation_command(value) {
                 send(input, &command).await?;
@@ -440,9 +630,11 @@ impl Session {
         if self.phase != Phase::Active {
             return Err("protocol");
         }
-        if value["command"] == "plan" && self.selection.is_some() {
-            let plan = serde_json::from_value(value["plan"].take()).map_err(|_| "ports")?;
-            let result = self.change_plan(input, plan).await;
+        if value["command"] == "plan" && self.entry.host && self.manifest.forwarding.enabled() {
+            let result = match serde_json::from_value(value["plan"].take()) {
+                Ok(plan) => self.change_plan(input, plan).await,
+                Err(_) => Err("ports"),
+            };
             if matches!(result, Err("exited" | "timeout")) {
                 return result;
             }
@@ -453,7 +645,8 @@ impl Session {
         }
         let command: Command = serde_json::from_value(value).map_err(|_| "protocol")?;
         match &command {
-            Command::Chat { text } if self.manifest.room.chat && valid_message(text) => (),
+            Command::Chat { .. } if !self.room().chat || !self.chat_allowed => return Ok(()),
+            Command::Chat { text } if valid_message(text) => (),
             Command::Configure { config } if self.configuring.is_none() => {
                 if let Err(code) = self.manifest.validate_changes(&self.request, config) {
                     emit(Event::Configured {
@@ -464,11 +657,13 @@ impl Session {
                 self.configuring = Some(config.clone());
                 self.deadline = Instant::now() + COMMAND_TIMEOUT;
             }
-            Command::Bind { endpoint, local } if self.approvals() => {
+            Command::Bind { .. } if !self.approvals() => return Ok(()),
+            Command::Bind { endpoint, local } => {
                 if !self.offered.contains(endpoint) {
                     return Ok(());
                 }
-                if !self.manifest.forwarding.remapping && local.is_some_and(|p| p != endpoint.port)
+                if !self.manifest.forwarding.editable().remapping
+                    && local.is_some_and(|p| p != endpoint.port)
                 {
                     return Err("protocol");
                 }
@@ -509,26 +704,39 @@ impl Session {
         let mut refresh = interval(Duration::from_secs(self.core.track_seconds));
         refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         refresh.tick().await;
-        if let Some(selection) = &self.selection {
-            self.request.ports = selection.resolve()?;
-            sharing(&self.request.ports);
+        let ports = self.manifest.forwarding.base;
+        if self.selection.is_some() {
+            if ports.extra_ports {
+                println!("{}", json!({"event":"primary","ports":self.request.ports}));
+            } else {
+                sharing(&self.request.ports);
+            }
         }
         send(input, &self.request).await?;
-        let mut scan_failed = false;
+        if ports.extra_ports {
+            self.primary = std::mem::take(&mut self.request.ports);
+            self.selection = None;
+        }
+        let mut scan_failure = None;
         let mut line = Vec::new();
         loop {
             tokio::select! {
                 _ = sleep_until(self.deadline), if self.phase == Phase::Starting || self.configuring.is_some() => {
                     return Err("timeout");
                 }
-                _ = refresh.tick(), if self.phase == Phase::Active && self.selection.as_ref().is_some_and(Selection::tracking) => {
-                    match update_ports(input, &mut self.request, self.selection.as_ref().unwrap()).await {
-                        Err("processes") => {
-                            if !scan_failed { notice("processes"); }
-                            scan_failed = true;
+                probe = self.probes.next() => {
+                    if let Some(command) = probe {
+                        send(input, &command).await?;
+                    }
+                }
+                _ = refresh.tick(), if self.phase == Phase::Active && ports.editable().port_selection!=PortSelection::Fixed && self.selection.as_ref().is_some_and(Selection::tracking) => {
+                    match update_ports(input, &mut self.request, self.selection.as_ref().unwrap(), &self.primary).await {
+                        Err(code @ ("processes" | "portsLimit" | "portsRequired")) => {
+                            if scan_failure!=Some(code) { notice(code); }
+                            scan_failure=Some(code);
                         }
                         Err(code) => return Err(code),
-                        Ok(()) => scan_failed = false,
+                        Ok(()) => scan_failure=None,
                     }
                 }
                 command = commands.recv() => {
@@ -552,10 +760,14 @@ impl Session {
     }
 }
 
-fn save_profile(root: &Path, id: &str, edit: impl FnOnce(&mut Profile, &Core)) {
+fn save_profile(root: &Path, manifest: &Manifest, edit: impl FnOnce(&mut Profile, &Core)) {
     match Settings::update(root, |s| {
-        let profile = s.plugins.get_mut(id)?;
-        edit(profile, &s.core);
+        let profile = s.plugins.get_mut(&manifest.id)?;
+        if s.core.remember_room {
+            edit(profile, &s.core);
+        } else {
+            manifest.restore(profile, &s.core, false);
+        }
         Some(profile.clone())
     }) {
         Ok(Some(saved)) => println!("{}", json!({"event":"profile","saved":saved})),
@@ -566,23 +778,18 @@ fn save_profile(root: &Path, id: &str, edit: impl FnOnce(&mut Profile, &Core)) {
 fn notice(code: &str) {
     println!("{}", json!({"event":"notice","code":code}));
 }
-fn valid_text(value: &str, limit: usize) -> bool {
-    value.len() <= limit && !value.chars().any(char::is_control)
+fn latency(id: &str, ms: Option<u32>) {
+    println!("{}", json!({"event":"latency","id":id,"ms":ms}));
 }
 fn valid_member(member: &Member, hosting: bool) -> bool {
     valid_name(&member.id)
         && valid_text(&member.name, 256)
         && (!member.is_self || member.host == hosting)
         && member.version.as_deref().is_none_or(valid_version)
-        && member.profile_url.as_deref().is_none_or(|url| {
-            !member.anonymous
-                && valid_text(url, 2048)
-                && !url.chars().any(char::is_whitespace)
-                && url.strip_prefix("https://").is_some_and(|rest| {
-                    let host = rest.split(['/', '?', '#']).next().unwrap();
-                    !host.is_empty() && !host.contains(['@', '\\'])
-                })
-        })
+        && member
+            .profile_url
+            .as_deref()
+            .is_none_or(|url| !member.anonymous && valid_https(url))
 }
 fn valid_message(text: &str) -> bool {
     !text.trim().is_empty() && valid_text(text, 1024)
@@ -607,8 +814,9 @@ async fn update_ports(
     input: &mut ChildStdin,
     request: &mut Request,
     selection: &Selection,
+    primary: &[Backend],
 ) -> Result<()> {
-    let ports = selection.resolve()?;
+    let ports = selection.resolve(primary)?;
     if ports != request.ports {
         send(
             input,
@@ -627,8 +835,7 @@ async fn update_ports(
 mod tests {
     use super::*;
 
-    #[test]
-    fn link_reports_and_moderation_follow_the_current_roster() {
+    fn member_session(role: Role) -> Session {
         let manifest: Manifest = toml::from_str(
             r#"
             protocol = 1
@@ -641,7 +848,7 @@ mod tests {
         )
         .unwrap();
         let request = serde_json::from_value(json!({
-            "protocol":1,"plugin":"custom","role":"host","config":{}
+            "protocol":1,"plugin":"custom","role":role,"config":{}
         }))
         .unwrap();
         let core = Core {
@@ -657,6 +864,79 @@ mod tests {
                 code: None,
             })
             .unwrap();
+        session
+    }
+
+    #[tokio::test]
+    async fn probes_follow_eligible_peers_and_isolate_rejoins_and_timeouts() {
+        let mut session = member_session(Role::Join);
+        let room_deadline = session.deadline;
+        let roster = || {
+            serde_json::from_value(json!({"event":"members","items":[
+                {"id":"owner","name":"Owner","host":true,"canProbe":true},
+                {"id":"self","name":"Me","host":false,"isSelf":true,"canProbe":true},
+                {"id":"peer","name":"Peer","host":false,"canProbe":true},
+                {"id":"old","name":"Old","host":false}
+            ]}))
+            .unwrap()
+        };
+        let all = json!({"command":"probe"});
+        let one = json!({"command":"probe","id":"peer"});
+        session.event(roster()).unwrap();
+        assert!(session.begin_probes(&all).is_empty());
+        session.manifest.room.base.latency = true;
+        session.event(roster()).unwrap();
+        assert!(
+            session
+                .begin_probes(&json!({"command":"probe","id":null}))
+                .is_empty()
+        );
+        assert_eq!(session.begin_probes(&one), ["peer"]);
+        let Some(Command::Probe { id, token: first }) = session.probes.next().await else {
+            panic!("missing peer command");
+        };
+        assert_eq!(id, "peer");
+        session.event(roster()).unwrap();
+        assert_eq!(session.begin_probes(&all), ["owner"]);
+        assert!(session.begin_probes(&all).is_empty());
+
+        session.event(Event::Members { items: vec![] }).unwrap();
+        session.event(roster()).unwrap();
+        assert_eq!(session.begin_probes(&one), ["peer"]);
+        let Some(Command::Probe { id, token }) = session.probes.next().await else {
+            panic!("missing replacement command");
+        };
+        assert_eq!(id, "peer");
+        assert_ne!(token, first);
+        let latency = |token| Event::Latency {
+            id: "peer".into(),
+            token,
+            ms: 7,
+        };
+        assert!(session.event(latency(first)).unwrap());
+        assert!(session.begin_probes(&one).is_empty());
+        assert!(session.event(latency(token)).unwrap());
+        assert_eq!(session.begin_probes(&one), ["peer"]);
+        session.probes.expire(Instant::now() + PROBE_TIMEOUT);
+        assert_eq!(session.begin_probes(&one), ["peer"]);
+        let features = |enabled| Event::Features {
+            chat: false,
+            latency: enabled,
+            moderation: false,
+            extra_ports: false,
+        };
+        session.event(features(false)).unwrap();
+        assert!(session.event(latency(session.probes.last_token)).unwrap());
+        assert!(session.begin_probes(&one).is_empty());
+        session.event(roster()).unwrap();
+        session.event(features(true)).unwrap();
+        assert_eq!(session.begin_probes(&one), ["peer"]);
+        assert_eq!(session.deadline, room_deadline);
+    }
+
+    #[test]
+    fn link_reports_and_moderation_follow_the_current_roster() {
+        let mut session = member_session(Role::Host);
         let roster = json!({"event":"members","items":[
             {"id":"owner", "name":"Owner", "host":true, "isSelf":true},
             {"id":"user", "name":"Guest", "host":false, "profileUrl":"https://example.test/user"}
@@ -690,9 +970,9 @@ mod tests {
                 .moderation_command(json!({"command":"ban", "id":1}))
                 .is_none()
         );
-        session.manifest.room.moderation = false;
+        session.manifest.room.base.moderation = false;
         assert!(session.moderation_command(kick()).is_none());
-        session.manifest.room.moderation = true;
+        session.manifest.room.base.moderation = true;
         session.event(Event::Members { items: vec![] }).unwrap();
         assert!(session.event(link("user", 100)).unwrap());
         assert!(session.moderation_command(kick()).is_none());
@@ -732,7 +1012,7 @@ mod tests {
             entry = {type="exe",path="test.exe"}
             room = { implementation="plugin", chat=true, members=true }
             fields = [
-                {key="title", purpose="room_name", kind="text", label="name"},
+                {key="title", purpose="room_name", kind="text", label="name", scope="room", live=true},
                 {key="pin", kind="secret", label="pin"}
             ]
         "#,
@@ -802,6 +1082,21 @@ mod tests {
             })
             .unwrap();
         assert!(Settings::read(&root).unwrap().history.is_empty());
+        Settings::update(&root, |s| {
+            s.set_preferences(
+                Core {
+                    remember_room: false,
+                    ..Default::default()
+                },
+                [&session.manifest],
+            );
+        })
+        .unwrap();
+        session.configuring = Some(HashMap::from([("title".into(), "Live".into())]));
+        session.event(Event::Configured { error: None }).unwrap();
+        assert_eq!(session.request.config["title"], "Live");
+        let saved = Settings::read(&root).unwrap();
+        assert!(!saved.plugins["custom"].config.contains_key("title"));
         std::fs::remove_dir_all(root).unwrap();
     }
 

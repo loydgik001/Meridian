@@ -28,6 +28,10 @@ impl Platform for Session {
         Some(env!("CARGO_PKG_VERSION"))
     }
 
+    fn supports_probe(&self, version: Option<&str>) -> bool {
+        version.is_some_and(|v| !v.starts_with("0.1."))
+    }
+
     fn profile_url(&self, id: u64) -> Option<String> {
         (self.peer_kind(id) == Some(PeerKind::Account))
             .then(|| format!("https://steamcommunity.com/profiles/{id}"))

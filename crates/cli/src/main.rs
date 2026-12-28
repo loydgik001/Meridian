@@ -3,7 +3,7 @@ mod engine;
 mod room;
 mod session;
 
-use catalog::{Catalog, show_fields};
+use catalog::{Catalog, Values, assignment, show_fields};
 use engine::Engine;
 use multiplayer_sdk::Event;
 use serde_json::json;
@@ -16,6 +16,7 @@ meridian [--data-dir DIR] [--plugins DIR]... 命令
   fields ID                       查看插件字段、条件和当前值
   enable ID | disable ID          启用或停用插件
   save ID KEY=VALUE ...           保存插件设置
+  player ID KEY=VALUE ...         单独保存玩家资料
   settings [KEY=VALUE ...]        查看或修改通用设置
   adapter [KEY=VALUE ...]         查看或修改虚拟网卡设置
   account ID | login ID | logout ID
@@ -25,7 +26,7 @@ meridian [--data-dir DIR] [--plugins DIR]... 命令
   join ID [选项] [KEY=VALUE ...]  加入房间，按提示输入邀请码
 
   --mode lan|ports                选择插件支持的网络模式
-  --port tcp:7777[:8888]          房主分享本机端口，可重复，支持 UDP
+  --port tcp:7777[:8888]          房主分享 TCP 或 UDP 端口，协议和数量由当前模式决定
   --room ID                       加入大厅中的房间
   --password                      隐藏输入房间密码
 
@@ -122,7 +123,7 @@ fn run(args: &[String]) -> Result<()> {
         "settings" => return catalog.preferences(&engine, args),
         "adapter" => return catalog.adapter(&engine, args),
         "history" => return catalog.history(&engine, args),
-        "host" | "join" | "save" => (),
+        "host" | "join" | "save" | "player" => (),
         "fields" | "enable" | "disable" | "account" | "login" | "logout" | "browse" | "relays"
             if args.len() == 1 => {}
         _ => return Err(usage("命令或参数有误，请运行 meridian --help。")),
@@ -132,7 +133,7 @@ fn run(args: &[String]) -> Result<()> {
         .ok_or_else(|| usage("请指定插件 ID，运行 plugins 查看列表。"))?;
     let plugin = catalog
         .plugins
-        .iter()
+        .iter_mut()
         .find(|p| &p.manifest.id == id)
         .ok_or_else(|| usage("找不到插件，请运行 plugins 查看列表。"))?;
     let profile = catalog.settings.plugins.remove(id).unwrap_or_default();
@@ -147,6 +148,15 @@ fn run(args: &[String]) -> Result<()> {
             return Err(usage(format!("请先运行 meridian enable {id}。")));
         }
         "account" | "login" | "logout" => plugin.account(&engine, action, &profile)?,
+        "player" => {
+            let mut values = Values::new();
+            for pair in args {
+                let (field, value) = assignment(&plugin.manifest.fields, pair)?;
+                values.insert(field.key.clone(), value.to_owned());
+            }
+            engine.query("player", Some(plugin), Some(&json!(values)))?;
+            println!("已保存 {id} 玩家资料。");
+        }
         "browse" => {
             let rooms = plugin.browse(&engine)?;
             if rooms.is_empty() {

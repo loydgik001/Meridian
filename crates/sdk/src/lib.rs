@@ -13,6 +13,7 @@ pub mod capabilities;
 pub mod forwarding;
 #[cfg(feature = "lan")]
 pub mod lan;
+pub mod latency;
 #[cfg(feature = "room")]
 pub mod room;
 
@@ -47,6 +48,12 @@ pub enum Room {
 pub type Result<T> = std::result::Result<T, &'static str>;
 pub const PROTOCOL: u8 = 1;
 pub const MAX_LINE: u64 = 65536;
+/// The IPC roster limit also applies to rooms using their own wire protocol.
+pub const MAX_MEMBERS: usize = 256;
+
+pub fn valid_rgba(rgba: &str) -> bool {
+    rgba.len() == 8192 && rgba.bytes().all(|b| b.is_ascii_hexdigit())
+}
 
 pub fn valid_version(value: &str) -> bool {
     !value.is_empty()
@@ -98,6 +105,10 @@ impl Request {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "lowercase", deny_unknown_fields)]
 pub enum Command {
+    Probe {
+        id: String,
+        token: u64,
+    },
     Chat {
         text: String,
     },
@@ -161,6 +172,11 @@ pub struct Member {
     pub host: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_self: bool,
+    /// The local endpoint can measure a round trip to this member.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub can_probe: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub can_chat: Option<bool>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub anonymous: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -169,11 +185,21 @@ pub struct Member {
     pub version: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LinkRoute {
+    Direct,
+    Relay,
+    ViaHost,
+}
+
 /// A snapshot from the local transport. Missing measurements clear earlier values.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct LinkInfo {
     pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub route: Option<LinkRoute>,
     /// Round-trip time in milliseconds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ping: Option<u32>,
@@ -210,6 +236,17 @@ pub struct Lobby {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "lowercase", deny_unknown_fields)]
 pub enum Event {
+    Features {
+        chat: bool,
+        latency: bool,
+        moderation: bool,
+        #[serde(default, rename = "extraPorts")]
+        extra_ports: bool,
+    },
+    Details {
+        description: String,
+        game: Option<String>,
+    },
     Availability {
         friends: bool,
     },
@@ -237,6 +274,11 @@ pub enum Event {
         items: Vec<Member>,
     },
     Link(LinkInfo),
+    Latency {
+        id: String,
+        token: u64,
+        ms: u32,
+    },
     Bans {
         items: Vec<BannedMember>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -246,10 +288,7 @@ pub enum Event {
         name: String,
         text: String,
     },
-    Account {
-        online: bool,
-        name: String,
-    },
+    Account(Identity),
     Authorize {
         url: String,
     },
@@ -376,7 +415,7 @@ pub struct Backend {
 
 impl Backend {
     pub fn validate(ports: &[Self]) -> Result<()> {
-        if ports.len() > 128 {
+        if ports.len() > capabilities::MAX_PORTS {
             return Err("ports");
         }
         let mut endpoints = std::collections::HashSet::new();
