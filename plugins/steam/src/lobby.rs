@@ -25,7 +25,19 @@ const MAX_ROOMS: usize = 50;
 
 fn matchmaking_api() -> Result<*mut sys::ISteamMatchmaking> {
     let api = unsafe { sys::SteamAPI_SteamMatchmaking_v009() };
-    if api.is_null() { Err("lobby") } else { Ok(api) }
+    if api.is_null() {
+        eprintln!("[steam.lobby] SteamMatchmaking unavailable");
+        return Err("lobby");
+    }
+    Ok(api)
+}
+
+fn checked(success: bool, operation: &str) -> Result<()> {
+    if !success {
+        eprintln!("[steam.lobby] {operation} failed");
+        return Err("lobby");
+    }
+    Ok(())
 }
 
 pub(crate) fn player_name(name: String, id: u64) -> String {
@@ -70,30 +82,43 @@ impl Listing {
             let mut tick = tokio::time::interval(TICK);
             loop {
                 tokio::select! {
-                    res = &mut rx => return res.ok().and_then(|r| r.ok()),
-                    _ = tick.tick() => client.run_callbacks(),
+                    res = &mut rx => return res,
+                    _ = tick.tick() => crate::steam::poll(client),
                 }
             }
         })
         .await
-        .ok()
-        .flatten()
-        .ok_or("lobby")?;
+        .map_err(|_| {
+            eprintln!("[steam.lobby] CreateLobby timeout");
+            "lobby"
+        })?
+        .map_err(|_| {
+            eprintln!("[steam.lobby] CreateLobby callback closed");
+            "lobby"
+        })?
+        .map_err(|error| {
+            eprintln!("[steam.lobby] CreateLobby={error:?}");
+            "lobby"
+        })?;
         let listing = Self {
             client: client.clone(),
             id,
         };
-        if !mm.set_lobby_data(id, PLUGIN, PLUGIN_ID) {
-            return Err("lobby");
-        }
+        checked(
+            mm.set_lobby_data(id, PLUGIN, PLUGIN_ID),
+            "SetLobbyData(plugin)",
+        )?;
         Ok(listing)
     }
 
     // Steam lists the host. The player count tracks authenticated P2P links.
-    fn set_count(&self, count: usize) -> bool {
-        self.client
-            .matchmaking()
-            .set_lobby_data(self.id, COUNT, &count.to_string())
+    fn set_count(&self, count: usize) -> Result<()> {
+        checked(
+            self.client
+                .matchmaking()
+                .set_lobby_data(self.id, COUNT, &count.to_string()),
+            "SetLobbyData(count)",
+        )
     }
 }
 
@@ -117,27 +142,31 @@ impl room::Listing for Listing {
         // steamworks-rs 0.13.1 only wraps the lobby creation parameters. The
         // live setters operate on this owner's existing matchmaking handle.
         let api = matchmaking_api()?;
-        if !unsafe {
+        let limited = unsafe {
             sys::SteamAPI_ISteamMatchmaking_SetLobbyMemberLimit(
                 api,
                 self.id.raw(),
                 settings.limit.into(),
             )
-        } || !self.set_count(count)
-            || !self.client.matchmaking().set_lobby_data(
+        };
+        checked(limited, "SetLobbyMemberLimit")?;
+        self.set_count(count)?;
+        checked(
+            self.client.matchmaking().set_lobby_data(
                 self.id,
                 DETAILS,
                 &serde_json::to_string(&details).unwrap(),
-            )
-            || !unsafe { sys::SteamAPI_ISteamMatchmaking_SetLobbyType(api, self.id.raw(), kind) }
-        {
-            return Err("lobby");
-        }
-        Ok(())
+            ),
+            "SetLobbyData(details)",
+        )?;
+        checked(
+            unsafe { sys::SteamAPI_ISteamMatchmaking_SetLobbyType(api, self.id.raw(), kind) },
+            "SetLobbyType",
+        )
     }
 
     fn update_count(&self, count: usize) {
-        self.set_count(count);
+        let _ = self.set_count(count);
     }
 }
 
@@ -239,13 +268,12 @@ pub(crate) fn browse() -> Result<Vec<Lobby>> {
     let started = Instant::now();
     let mut public = None;
     while started.elapsed() < WAIT {
-        client.process_callbacks(|event| {
-            if let CallbackResult::LobbyDataUpdate(update) = event {
-                search.update(update);
-            }
+        client.process_callbacks(|event| match event {
+            CallbackResult::LobbyDataUpdate(update) => search.update(update),
+            other => crate::steam::observe(other),
         });
         if let Ok(result) = rx.try_recv() {
-            public = result.ok();
+            public = Some(result);
         }
         if public.is_some()
             && (search.pending.is_empty() || started.elapsed() > Duration::from_secs(3))
@@ -254,6 +282,15 @@ pub(crate) fn browse() -> Result<Vec<Lobby>> {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+    let public = match public {
+        Some(result) => result
+            .inspect_err(|error| eprintln!("[steam.lobby] RequestLobbyList={error:?}"))
+            .ok(),
+        None => {
+            eprintln!("[steam.lobby] RequestLobbyList timeout");
+            None
+        }
+    };
     let mut remaining = MAX_LINE as usize - 64;
     let items: Vec<_> = search
         .finish(public.as_deref().unwrap_or_default())

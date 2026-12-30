@@ -169,17 +169,13 @@ async fn query_response(
     action: &std::ffi::OsStr,
     manifest: &Manifest,
 ) -> Result<()> {
-    let mut process = command
-        .arg(action)
-        .stdin(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|_| "launch")?;
+    let mut process = entry::spawn(command.arg(action).stdin(Stdio::null()))?;
     let mut output = BufReader::new(process.stdout.take().unwrap()).take(MAX_LINE + 1);
     let mut line = String::new();
     loop {
         line.clear();
         if output.read_line(&mut line).await.map_err(|_| "protocol")? == 0 {
+            entry::finish(&mut process, true).await;
             return Err("exited");
         }
         if line.len() > MAX_LINE as usize || !line.ends_with('\n') {
@@ -205,7 +201,7 @@ async fn query_response(
             _ => return Err("protocol"),
         }
         emit(event);
-        let _ = timeout(Duration::from_secs(3), process.wait()).await;
+        entry::finish(&mut process, false).await;
         return Ok(());
     }
 }
@@ -492,23 +488,18 @@ async fn supervise() -> Result<()> {
     }
     let mut session = Session::new(root, manifest, core, request, selection, game)?;
     own_process_tree()?;
-    let mut plugin = command
-        .stdin(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|_| "launch")?;
+    let mut plugin = entry::spawn(command.stdin(Stdio::piped()))?;
     let mut input = plugin.stdin.take().unwrap();
     let result = session
         .run(&mut input, plugin.stdout.take().unwrap(), profile)
         .await;
     session.transition(Phase::Stopping);
     drop(input);
-    if timeout(Duration::from_secs(3), plugin.wait())
-        .await
-        .is_err()
-    {
-        let _ = plugin.kill().await;
-    }
+    entry::finish(
+        &mut plugin,
+        matches!(result, Err("exited" | "disconnected")),
+    )
+    .await;
     session.transition(Phase::Idle);
     result
 }

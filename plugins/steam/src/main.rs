@@ -6,8 +6,8 @@ mod session;
 mod steam;
 
 use multiplayer_sdk::{
-    AccountAction, Commands, Event, Identity, Lobby, Provider, Relay, Request, Result, emit, room,
-    run_plugin,
+    AccountAction, Commands, Event, Identity, Lobby, Provider, Relay, Request, Result, Role, emit,
+    room, run_plugin,
 };
 
 const PLUGIN_ID: &str = "steam";
@@ -49,10 +49,16 @@ async fn start(request: Request, commands: Commands) -> Result<()> {
         return Err("config");
     }
     let session = steam::prepare(&request).await?;
-    room::run(&request, commands, "127.0.0.1", async |controls| {
+    let login = session.login.clone();
+    let result = room::run(&request, commands, "127.0.0.1", async |controls| {
         steam::open(session, &request, controls).await
     })
-    .await
+    .await;
+    // A stopped listener closes the shared room's incoming channel.
+    if request.role == Role::Host && result == Err("disconnected") {
+        login.check_session()?;
+    }
+    result
 }
 
 fn main() {

@@ -11,6 +11,41 @@ use tokio::{sync::mpsc, time::timeout};
 use traffic::{Frame, Policy};
 use uuid::Uuid;
 
+// Success is one byte (1). A failure is a one-byte length followed by a typed JSON pair.
+#[cfg(any(windows, test))]
+#[doc(hidden)]
+pub mod setup {
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Debug, Copy, Clone, Serialize, Deserialize, PartialEq)]
+    pub enum Stage {
+        WintunLoad,
+        AdapterCreate,
+        SessionStart,
+        AdapterIndex,
+        SystemRoot,
+        NetshAddress,
+        NetshMetric,
+        NetshMtu,
+    }
+
+    #[derive(Debug, Serialize, Deserialize, PartialEq)]
+    pub enum Cause {
+        Win32(u32),
+        Exit(u32),
+        Unavailable,
+    }
+
+    impl From<std::io::Error> for Cause {
+        fn from(error: std::io::Error) -> Self {
+            match error.raw_os_error() {
+                Some(code) if code != 0 => Self::Win32(code as u32),
+                _ => Self::Unavailable,
+            }
+        }
+    }
+}
+
 pub struct Lan {
     policy: Policy,
 }
@@ -68,14 +103,14 @@ impl Lan {
     pub async fn join(self, mut remote: Link, on_ready: impl FnOnce()) -> Result<()> {
         let (net, id) = timeout(Duration::from_secs(12), assignment(&mut remote.rx))
             .await
-            .map_err(|_| "timeout")??;
+            .unwrap_or(Err("timeout"))
+            .inspect_err(|error| eprintln!("[lan.adapter] stage=assignment error={error}"))?;
         let ip = Ipv4Addr::new(10, 214, net, id);
         let host = remote.tx.clone();
-        let session = adapter::run(
-            ip,
-            self.policy.discovery,
-            self.policy.mtu,
-            |nic| async move {
+        let mut stage = "elevation_or_setup";
+        let session = adapter::run(ip, self.policy.discovery, self.policy.mtu, |nic| {
+            stage = "routing";
+            async move {
                 let host = Ipv4Addr::new(10, 214, net, 1);
                 ready(None, &host.to_string());
                 emit(Event::Lan {
@@ -84,14 +119,19 @@ impl Lan {
                 });
                 on_ready();
                 self.route_guest(net, id, nic, remote).await
-            },
-        );
+            }
+        });
         // The host can leave while Windows is waiting for elevation.
         tokio::select! {
             biased;
             _ = host.closed() => Err("disconnected"),
             result = session => result,
         }
+        .inspect_err(|error| {
+            if *error == "disconnected" {
+                eprintln!("[lan.adapter] stage={stage} error=host_disconnected");
+            }
+        })
     }
 
     async fn route_host(
@@ -104,7 +144,10 @@ impl Lan {
         loop {
             tokio::select! {
                 peer = incoming.recv() => {
-                    let link = peer.ok_or("disconnected")?;
+                    let link = peer.ok_or_else(|| {
+                        eprintln!("[lan.adapter] stage=host_routing error=incoming_closed");
+                        "disconnected"
+                    })?;
                     let Some(id) = (2..=254).find(|id| !links.iter().any(|(other, _)| other == id)) else { continue; };
                     let assignment = Packet::Reliable(vec![10, 214, net, id]);
                     if link.tx.try_send(assignment).is_ok() {

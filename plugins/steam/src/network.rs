@@ -14,7 +14,11 @@ use steamworks::{
 // The plugin process owns one Steam context. Both login modes share its global utilities.
 fn utils() -> Result<*mut sys::ISteamNetworkingUtils> {
     let ptr = unsafe { sys::SteamAPI_SteamNetworkingUtils_SteamAPI_v004() };
-    if ptr.is_null() { Err("steam") } else { Ok(ptr) }
+    if ptr.is_null() {
+        eprintln!("[steam.route] SteamNetworkingUtils unavailable");
+        return Err("steam");
+    }
+    Ok(ptr)
 }
 
 pub(crate) async fn relays() -> Result<Vec<Relay>> {
@@ -33,7 +37,7 @@ fn measure(client: &Client) -> Result<Vec<Relay>> {
     let deadline = Instant::now() + Duration::from_secs(15);
     let mut current = None;
     loop {
-        client.run_callbacks();
+        crate::steam::poll(client);
         let status = network.detailed_relay_network_status();
         if matches!(status.availability(), Ok(NetworkingAvailability::Current)) {
             let since = current.get_or_insert_with(Instant::now);
@@ -67,6 +71,14 @@ fn measure(client: &Client) -> Result<Vec<Relay>> {
     }
     relays.sort_by_key(|item| item.ping.unwrap_or(u32::MAX));
     if relays.is_empty() {
+        let status = network.detailed_relay_network_status();
+        eprintln!(
+            "[steam.relay] GetPOPList={count} availability={:?} config={:?} relay={:?} debug={}",
+            status.availability(),
+            status.network_config(),
+            status.any_relay(),
+            status.debugging_message().replace(char::is_control, " ")
+        );
         return Err("relayUnavailable");
     }
     Ok(relays)
@@ -143,7 +155,10 @@ pub(crate) fn configure(request: &Request) -> Result<()> {
     let number = |key, value| {
         unsafe { sys::SteamAPI_ISteamNetworkingUtils_SetGlobalConfigValueInt32(api, key, value) }
             .then_some(())
-            .ok_or("route")
+            .ok_or_else(|| {
+                eprintln!("[steam.route] SetGlobalConfigValueInt32 failed key={key:?}");
+                "route"
+            })
     };
     let text = |key, field| {
         let value = CString::new(request.value(field)?).map_err(|_| "config")?;
@@ -152,7 +167,10 @@ pub(crate) fn configure(request: &Request) -> Result<()> {
             sys::SteamAPI_ISteamNetworkingUtils_SetGlobalConfigValueString(api, key, value.as_ptr())
         }
         .then_some(())
-        .ok_or("route")
+        .ok_or_else(|| {
+            eprintln!("[steam.route] SetGlobalConfigValueString failed field={field}");
+            "route"
+        })
     };
     let seconds: i32 = request
         .value("timeout")?
@@ -167,6 +185,7 @@ pub(crate) fn configure(request: &Request) -> Result<()> {
     let location = request.value("relayCluster")?;
     if location != "auto" {
         if !valid_pop(location) {
+            eprintln!("[steam.route] invalid relayCluster");
             return Err("route");
         }
         text(

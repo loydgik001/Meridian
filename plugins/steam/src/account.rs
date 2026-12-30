@@ -23,11 +23,20 @@ use tokio::time::{interval, timeout};
 // their interface pointers, which can still be null while Steam is starting.
 pub(crate) fn desktop_client() -> Result<Client> {
     if !unsafe { sys::SteamAPI_IsSteamRunning() } {
+        eprintln!("[steam.login] SteamAPI_IsSteamRunning=false");
         return Err("steam");
     }
-    let client = Client::init_app(APP_ID).map_err(|_| "steam")?;
-    if unsafe { sys::SteamAPI_SteamUser_v023().is_null() } || !client.user().logged_on() {
+    let client = Client::init_app(APP_ID).map_err(|error| {
+        eprintln!("[steam.login] SteamAPI_Init app={APP_ID} {error:?}");
+        "steam"
+    })?;
+    if unsafe { sys::SteamAPI_SteamUser_v023().is_null() } {
+        eprintln!("[steam.login] SteamUser unavailable");
         return Err("steam");
+    }
+    if !client.user().logged_on() {
+        eprintln!("[steam.login] BLoggedOn=false");
+        return Err("steamOffline");
     }
     Ok(client)
 }
@@ -36,6 +45,10 @@ pub(crate) fn social_client() -> Result<(Client, u64)> {
     let client = desktop_client()?;
     let id = client.user().steam_id().raw();
     if !is_user(id) || unsafe { sys::SteamAPI_SteamFriends_v018().is_null() } {
+        eprintln!(
+            "[steam.login] valid_user={} SteamFriends required",
+            is_user(id)
+        );
         return Err("steam");
     }
     Ok((client, id))
@@ -67,7 +80,7 @@ pub(crate) async fn identity() -> Identity {
     // Steam can return the name before the avatar has reached its local cache.
     account.avatar = timeout(Duration::from_millis(750), async {
         loop {
-            client.process_callbacks(|_| {});
+            crate::steam::poll(&client);
             let avatar = small_avatar(&client, user);
             if avatar.is_some() || !pending {
                 return avatar.map(AccountAvatar::Rgba);
@@ -98,6 +111,7 @@ impl Login {
             sys::SteamAPI_SteamNetworkingSockets_SteamAPI_v012().is_null()
                 || sys::SteamAPI_SteamUtils_v010().is_null()
         } {
+            eprintln!("[steam.login] SteamNetworkingSockets or SteamUtils unavailable");
             return Err("steam");
         }
         Ok(Self {
@@ -126,7 +140,10 @@ impl Login {
             ServerMode::NoAuthentication,
             concat!(env!("CARGO_PKG_VERSION"), ".0"),
         )
-        .map_err(|_| "anonymous")?;
+        .map_err(|error| {
+            eprintln!("[steam.anonymous] SteamGameServer_Init {error:?}");
+            "anonymous"
+        })?;
         server.set_product(&APP_ID.to_string());
         server.set_game_description("Meridian");
         server.set_dedicated_server(true);
@@ -138,8 +155,17 @@ impl Login {
                 let mut result = None;
                 callbacks.process_callbacks(|event| match event {
                     CallbackResult::SteamServersConnected(_) => result = Some(Ok(())),
-                    CallbackResult::SteamServerConnectFailure(e) if !e.still_retrying => {
-                        result = Some(Err("anonymous"));
+                    CallbackResult::SteamServerConnectFailure(e) => {
+                        eprintln!(
+                            "[steam.anonymous] connect={:?} retrying={}",
+                            e.reason, e.still_retrying
+                        );
+                        if !e.still_retrying {
+                            result = Some(Err("anonymous"));
+                        }
+                    }
+                    CallbackResult::SteamServersDisconnected(e) => {
+                        eprintln!("[steam.anonymous] disconnected={:?}", e.reason)
                     }
                     _ => (),
                 });
@@ -149,9 +175,13 @@ impl Login {
             }
         })
         .await
-        .map_err(|_| "timeout")??;
+        .map_err(|_| {
+            eprintln!("[steam.anonymous] login timeout 30s");
+            "timeout"
+        })??;
         let id = server.steam_id().raw();
         if !is_anonymous(id) {
+            eprintln!("[steam.anonymous] invalid server identity");
             return Err("anonymous");
         }
         Ok(Self {
@@ -180,10 +210,11 @@ impl Login {
         }
     }
 
-    pub fn connected(&self) -> bool {
+    pub fn check_session(&self) -> Result<()> {
         match &self.server {
-            Some(server) => server.steam_id().raw() == self.id,
-            None => self.callbacks.user().logged_on(),
+            Some(server) if server.steam_id().raw() != self.id => Err("anonymousLost"),
+            None if !self.callbacks.user().logged_on() => Err("steamOffline"),
+            _ => Ok(()),
         }
     }
 

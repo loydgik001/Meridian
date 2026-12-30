@@ -152,6 +152,17 @@ struct Player {
     disconnect: Option<oneshot::Sender<Rejection>>,
 }
 
+enum AdmissionError {
+    Reject(Rejection),
+    Transport(&'static str),
+}
+
+impl From<Rejection> for AdmissionError {
+    fn from(reason: Rejection) -> Self {
+        Self::Reject(reason)
+    }
+}
+
 fn avatar_event(id: u64, rgba: &str) -> Event {
     Event::Avatar {
         id: id.to_string(),
@@ -444,12 +455,15 @@ impl<P: Platform> Host<P> {
         &self,
         connection: &mut impl Connection,
         id: u64,
-    ) -> std::result::Result<Hello, Rejection> {
+    ) -> std::result::Result<Hello, AdmissionError> {
         if id == self.platform.id() {
-            return Err(Rejection::Invite);
+            return Err(Rejection::Invite.into());
         }
         let kind = self.platform.peer_kind(id).ok_or(Rejection::Invite)?;
-        let bytes = connection.receive().await.map_err(|_| Rejection::Invite)?;
+        let bytes = connection
+            .receive()
+            .await
+            .map_err(AdmissionError::Transport)?;
         self.check_access(id, kind)?;
         let mut hello: Hello = serde_json::from_slice(&bytes).map_err(|_| Rejection::Invite)?;
         if hello.code != self.code
@@ -459,15 +473,18 @@ impl<P: Platform> Host<P> {
             if self.features.password {
                 self.failures.borrow_mut().record(id, kind, Instant::now());
             }
-            return Err(Rejection::Invite);
+            return Err(Rejection::Invite.into());
         }
         if self.settings.borrow().locked() {
             let mut nonce = [0; 16];
             SystemRandom::new()
                 .fill(&mut nonce)
                 .map_err(|_| Rejection::Locked)?;
-            connection.send(&nonce).map_err(|_| Rejection::Locked)?;
-            let proof = connection.receive().await.map_err(|_| Rejection::Locked)?;
+            connection.send(&nonce).map_err(AdmissionError::Transport)?;
+            let proof = connection
+                .receive()
+                .await
+                .map_err(AdmissionError::Transport)?;
             // Capacity, policy, retry window and password can change during the challenge.
             self.check_access(id, kind)?;
             if let Some(key) = &self.settings.borrow().password
@@ -479,7 +496,7 @@ impl<P: Platform> Host<P> {
                 .is_err()
             {
                 self.failures.borrow_mut().record(id, kind, Instant::now());
-                return Err(Rejection::Locked);
+                return Err(Rejection::Locked.into());
             }
         }
         if let Some(name) = self.platform.display_name(id) {
@@ -496,16 +513,29 @@ impl<P: Platform> Host<P> {
     ) {
         let hello = match timeout(HANDSHAKE, self.authenticate(&mut connection, id)).await {
             Ok(Ok(hello)) => hello,
-            Ok(Err(reason)) => {
+            Ok(Err(AdmissionError::Reject(reason))) => {
                 connection.reject(reason);
                 return;
             }
-            Err(_) => return,
+            Ok(Err(AdmissionError::Transport(error))) => {
+                eprintln!("[room.accept] handshake={error}");
+                return;
+            }
+            Err(_) => {
+                eprintln!("[room.accept] handshake timeout");
+                return;
+            }
         };
-        if connection
-            .send(&serde_json::to_vec(&self.room()).unwrap())
-            .is_err()
-        {
+        let permit = match accepted.try_reserve() {
+            Ok(permit) => permit,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                connection.reject(Rejection::Full);
+                return;
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => return,
+        };
+        if let Err(error) = connection.send(&serde_json::to_vec(&self.room()).unwrap()) {
+            eprintln!("[room.accept] response={error}");
             return;
         }
         let host = self.clone();
@@ -533,9 +563,7 @@ impl<P: Platform> Host<P> {
             host.chat(id, text)
         });
         let tx = link.tx.clone();
-        if accepted.try_send(link).is_err() {
-            return;
-        }
+        permit.send(link);
         let mut events = self.events.subscribe();
         let (disconnect, removed) = oneshot::channel();
         self.players.borrow_mut().insert(

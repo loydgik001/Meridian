@@ -1,6 +1,6 @@
 protocol = 1
 id = "steam"
-version = "0.2.0"
+version = "0.2.1"
 name = "plugin_name"
 description = "plugin_description"
 icon = "icon.png"
@@ -271,6 +271,10 @@ default = "true"
 
 [errors]
 steam = "error_steam"
+steamOffline = "error_steam_offline"
+anonymousLost = "error_anonymous_lost"
+listen = "error_listen"
+connect = "error_connect"
 route = "error_route"
 self = "error_self"
 room = "error_room"
